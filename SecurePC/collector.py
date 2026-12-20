@@ -276,7 +276,7 @@ class Collector:
             raise CollectorError("오프라인 모드")
 
         def get():
-            req = urllib.request.Request(url, headers={"User-Agent": "WinSecAgent"})
+            req = urllib.request.Request(url, headers={"User-Agent": "SecurePC"})
             try:
                 with urllib.request.urlopen(req, timeout=timeout) as r:
                     return json.loads(r.read().decode("utf-8-sig"))

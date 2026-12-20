@@ -344,5 +344,5 @@ def render_dashboard(history: list[dict], results, summary: dict, meta: dict) ->
 <table class="list"><thead><tr><th>일시</th><th>점수</th><th>등급</th><th>변화</th><th>취약</th><th>주의</th><th>양호</th><th>보고서</th></tr></thead>
 <tbody>{hist_rows}</tbody></table>
 <p class="note">상세 보고서는 최근 {30}회분만 보관합니다. 점수 이력은 최대 400회까지 보관합니다.</p></section>
-<footer>WinSecAgent {_e(meta.get("version"))} · 이 페이지는 5분마다 새로 고칩니다.</footer>
+<footer>SecurePC {_e(meta.get("version"))} · 이 페이지는 5분마다 새로 고칩니다.</footer>
 </div></body></html>"""

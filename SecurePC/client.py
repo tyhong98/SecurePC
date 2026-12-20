@@ -23,7 +23,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlparse
 
-log = logging.getLogger("WinSecAgent")
+log = logging.getLogger("SecurePC")
 TIMEOUT = 20
 ALLOWED_COMMANDS = {"scan_now", "set_schedule"}
 
@@ -112,7 +112,7 @@ def request(cfg: dict, method: str, path: str, body: dict | None = None, auth=Tr
     url = cfg["server"] + path
     if urlparse(url).scheme == "http" and not _is_loopback(url) and not cfg.get("allow_http"):
         raise ServerError("다른 PC의 서버에는 HTTPS로만 연결합니다 (--allow-http로 예외 허용)")
-    headers = {"User-Agent": "WinSecAgent", "Accept": "application/json"}
+    headers = {"User-Agent": "SecurePC", "Accept": "application/json"}
     data = None
     if body is not None:
         data = gzip.compress(json.dumps(body, ensure_ascii=False, default=str).encode("utf-8"))

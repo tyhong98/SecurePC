@@ -1,4 +1,4 @@
-"""WinSecAgent 설치 파일(Setup.exe) 빌드 스크립트.
+"""SecurePC 설치 파일(Setup.exe) 빌드 스크립트.
 
 Windows 또는 Linux에서 실행할 수 있습니다. 필요한 것: Python 3.9+, NSIS(makensis).
   Windows: https://nsis.sourceforge.io 에서 NSIS 설치
@@ -9,7 +9,7 @@ Windows 또는 Linux에서 실행할 수 있습니다. 필요한 것: Python 3.9
 동작:
   1. NuGet에서 Windows용 Python(x64)을 내려받아 설치 파일에 내장합니다 (대상 PC에 Python 불필요).
   2. 불필요한 파일(pip, 헤더 등)을 제거하고 에이전트 코드와 함께 build/stage에 모읍니다.
-  3. makensis로 dist/WinSecAgent-Setup-<버전>.exe를 만듭니다.
+  3. makensis로 dist/SecurePC-Setup-<버전>.exe를 만듭니다.
 """
 from __future__ import annotations
 
@@ -76,7 +76,7 @@ def stage(pkg: Path, out: Path):
     agent.mkdir()
     for f in AGENT_FILES:
         shutil.copy2(ROOT / f, agent / f)
-    for f in ("scan.cmd", "status.cmd", "WinSecAgent.cmd"):
+    for f in ("scan.cmd", "status.cmd", "SecurePC.cmd"):
         shutil.copy2(ROOT / "installer" / f, out / f)
     shutil.copy2(ROOT / "README.md", out / "README.md")
     icons = out / "icons"
@@ -103,13 +103,13 @@ def main() -> int:
     dist = ROOT / "dist"
     dist.mkdir(exist_ok=True)
     stage(fetch_python(build / "cache"), out_stage)
-    outfile = dist / f"WinSecAgent-Setup-{version}.exe"
+    outfile = dist / f"SecurePC-Setup-{version}.exe"
     flag = "/" if sys.platform == "win32" else "-"
     cmd = [find_makensis(), f"{flag}V2", f"{flag}DVERSION={version}", f"{flag}DSTAGE={out_stage}",
            f"{flag}DOUTFILE={outfile}", str(ROOT / "installer" / "installer.nsi")]
     print("NSIS 빌드:", " ".join(cmd))
     subprocess.run(cmd, check=True)
-    uninst = dist / f"WinSecAgent-Uninstall-{version}.exe"
+    uninst = dist / f"SecurePC-Uninstall-{version}.exe"
     subprocess.run([find_makensis(), f"{flag}V2", f"{flag}DVERSION={version}", f"{flag}DOUTFILE={uninst}",
                     str(ROOT / "installer" / "uninstaller.nsi")], check=True)
     for f in (outfile, uninst):

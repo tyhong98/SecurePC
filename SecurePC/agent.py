@@ -32,9 +32,9 @@ from collector import Collector, CollectorError
 from report import render, render_dashboard
 import client
 
-VERSION = "0.4.0"
-APP_NAME = "WinSecAgent"
-TASK_PATH = "\\WinSecAgent\\"
+VERSION = "0.5.0"
+APP_NAME = "SecurePC"
+TASK_PATH = "\\SecurePC\\"
 TASK_NAME = "DailyScan"
 POLL_TASK = "ServerSync"
 LOCAL_SERVER = "http://127.0.0.1:8470"
@@ -302,7 +302,7 @@ def install_daily(at: str) -> int:
         "$p=New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest;"
         f"Register-ScheduledTask -TaskPath {_ps_quote(TASK_PATH)} -TaskName {_ps_quote(TASK_NAME)} "
         "-Action $a -Trigger $t -Settings $s -Principal $p "
-        "-Description 'WinSecAgent 일일 보안 진단' -Force | Out-Null"
+        "-Description 'SecurePC 일일 보안 진단' -Force | Out-Null"
     )
     try:
         _run_ps(script)
@@ -362,7 +362,7 @@ def cmd_status(args) -> int:
         print(f"확인 실패: {e}")
         return 1
     if "NOT_INSTALLED" in out:
-        print("자동 진단이 등록되어 있지 않습니다. (등록: 관리자 권한으로 WinSecAgent install)")
+        print("자동 진단이 등록되어 있지 않습니다. (등록: 관리자 권한으로 SecurePC install)")
         if not Collector().is_admin():
             print("※ 관리자 권한이 아니면 등록된 작업이 보이지 않을 수 있습니다. 관리자 PowerShell에서 다시 확인하세요.")
         return 1
@@ -391,7 +391,7 @@ def cmd_status(args) -> int:
     elif config_unreadable():
         print("관리 서버: 확인하려면 관리자 권한으로 실행하세요")
     else:
-        print("관리 서버: 연결 안 됨 (등록: WinSecAgent register --server 주소 --token 토큰)")
+        print("관리 서버: 연결 안 됨 (등록: SecurePC register --server 주소 --token 토큰)")
     return 0
 
 
@@ -420,7 +420,7 @@ def install_poll_task() -> int:
         "$p=New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest;"
         f"Register-ScheduledTask -TaskPath {_ps_quote(TASK_PATH)} -TaskName {_ps_quote(POLL_TASK)} "
         "-Action $a -Trigger @($t1,$t2) -Settings $s -Principal $p "
-        "-Description 'WinSecAgent 관리 서버 동기화 (5분마다)' -Force | Out-Null"
+        "-Description 'SecurePC 관리 서버 동기화 (5분마다)' -Force | Out-Null"
     )
     try:
         _run_ps(script)
@@ -520,7 +520,7 @@ def cmd_poll(args) -> int:
 
 # ===================================================================== main
 def build_parser():
-    ap = argparse.ArgumentParser(prog="WinSecAgent", description="Windows PC 보안 진단 에이전트")
+    ap = argparse.ArgumentParser(prog="SecurePC", description="Windows PC 보안 진단 에이전트")
     ap.add_argument("--version", action="version", version=VERSION)
     sub = ap.add_subparsers(dest="command")
 

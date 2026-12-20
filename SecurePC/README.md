@@ -1,11 +1,11 @@
-# WinSecAgent: Windows PC 보안 진단 에이전트
+# SecurePC: Windows PC 보안 진단 에이전트
 
 Windows PC의 보안 설정을 **읽기 전용**으로 점검하고, 점수와 조치 방법이 담긴 HTML/JSON 보고서를 만듭니다.
 설치하면 작업 스케줄러에 등록되어 **매일 자동으로 진단**합니다. 시스템 설정은 바꾸지 않습니다.
 
 ## 설치
 
-1. `dist\WinSecAgent-Setup-0.3.1.exe`를 실행합니다 (관리자 권한 필요, 64비트 Windows 10/11).
+1. `dist\SecurePC-Setup-0.5.0.exe`를 실행합니다 (관리자 권한 필요, 64비트 Windows 10/11).
 2. 구성 요소를 선택합니다.
    - 에이전트 (필수): 진단 코드와 내장 Python 런타임. 대상 PC에 Python을 따로 설치할 필요가 없습니다.
    - 매일 자동 진단 (기본 선택): 매일 09:00에 SYSTEM 권한으로 실행합니다. PC가 꺼져 있었다면 켜진 뒤 실행합니다.
@@ -17,19 +17,32 @@ Windows PC의 보안 설정을 **읽기 전용**으로 점검하고, 점수와 �
 
 | 항목 | 경로 |
 |---|---|
-| 프로그램 | `C:\Program Files\WinSecAgent` |
-| 보고서 | `C:\ProgramData\WinSecAgent\reports` (최근 30회 보관, `latest.html`이 최신) |
-| 로그 | `C:\ProgramData\WinSecAgent\agent.log` |
-| 시작 메뉴 | WinSecAgent > 지금 보안 진단 / 진단 현황 대시보드 / 최근 진단 보고서 / 보고서 폴더 / 자동 진단 상태 / 트레이 아이콘 실행 / 제거 |
-| 자동 진단 작업 | 작업 스케줄러 > `\WinSecAgent\DailyScan` |
+| 프로그램 | `C:\Program Files\SecurePC` |
+| 보고서 | `C:\ProgramData\SecurePC\reports` (최근 30회 보관, `latest.html`이 최신) |
+| 로그 | `C:\ProgramData\SecurePC\agent.log` |
+| 시작 메뉴 | SecurePC > 지금 보안 진단 / 진단 현황 대시보드 / 최근 진단 보고서 / 보고서 폴더 / 자동 진단 상태 / 트레이 아이콘 실행 / 제거 |
+| 자동 진단 작업 | 작업 스케줄러 > `\SecurePC\DailyScan` |
+
+### 0.4.0 이하(WinSecAgent)에서 업그레이드
+
+0.5.0부터 프로그램 이름이 **WinSecAgent에서 SecurePC로** 바뀌었습니다. 설치 폴더, 데이터 폴더, 작업 스케줄러, 레지스트리 이름이 모두 달라졌지만, 0.5.0 설치 파일을 그대로 실행하면 됩니다. 설치 파일이 다음을 자동으로 처리합니다.
+
+1. 이전 버전의 자동 진단, 관리 서버, 트레이 아이콘을 멈춥니다.
+2. `C:\ProgramData\WinSecAgent`의 보고서, 점수 이력, 관리 서버 등록 정보, 관리 서버 DB를 `C:\ProgramData\SecurePC`로 복사합니다. 새 폴더가 이미 있으면 덮어쓰지 않습니다.
+3. 이전 설치(`C:\Program Files\WinSecAgent`, `\WinSecAgent\` 작업, 시작 메뉴와 바탕 화면 바로 가기, 레지스트리)를 지웁니다.
+4. 이전에 관리 서버를 설치했다면 관리 서버 구성 요소를 기본으로 선택합니다.
+
+원본 데이터 폴더 `C:\ProgramData\WinSecAgent`는 안전을 위해 남겨 둡니다. 업그레이드가 잘 됐는지 확인한 뒤 직접 지우거나, 제거할 때 "보고서도 삭제"를 고르면 함께 지워집니다.
+관리자 페이지는 세션 쿠키 이름이 바뀌어 한 번 다시 로그인해야 합니다. 계정과 단말 목록은 그대로입니다.
+단독 제거 프로그램 `SecurePC-Uninstall-0.5.0.exe`는 0.4.0 이하만 설치된 PC도 제거할 수 있습니다.
 
 ## 제거
 
 다음 중 하나로 제거합니다.
 
-- **단독 제거 프로그램** `WinSecAgent-Uninstall-0.3.1.exe` 실행 (설치 파일과 함께 배포)
-- 시작 메뉴 > WinSecAgent > **WinSecAgent 제거**
-- 설정 > 앱 > 설치된 앱 > **WinSecAgent 보안 진단 에이전트** > 제거
+- **단독 제거 프로그램** `SecurePC-Uninstall-0.5.0.exe` 실행 (설치 파일과 함께 배포)
+- 시작 메뉴 > SecurePC > **SecurePC 제거**
+- 설정 > 앱 > 설치된 앱 > **SecurePC 보안 진단 에이전트** > 제거
 
 단독 제거 프로그램은 레지스트리에서 설치 위치를 찾아 아래 항목을 모두 정리합니다. 설치가 일부 손상되어 `uninstall.exe`가 없어도 동작합니다.
 - 프로그램 파일
@@ -38,9 +51,9 @@ Windows PC의 보안 설정을 **읽기 전용**으로 점검하고, 점수와 �
 - 시작 메뉴와 바탕 화면 바로 가기
 
 ```
-WinSecAgent-Uninstall-0.3.1.exe              # 확인 창 표시 (보고서 삭제 여부를 묻습니다)
-WinSecAgent-Uninstall-0.3.1.exe /S           # 화면 없이 제거, 보고서는 보존
-WinSecAgent-Uninstall-0.3.1.exe /S /PURGE    # 화면 없이 제거, 보고서·이력·로그까지 삭제
+SecurePC-Uninstall-0.5.0.exe              # 확인 창 표시 (보고서 삭제 여부를 묻습니다)
+SecurePC-Uninstall-0.5.0.exe /S           # 화면 없이 제거, 보고서는 보존
+SecurePC-Uninstall-0.5.0.exe /S /PURGE    # 화면 없이 제거, 보고서·이력·로그까지 삭제
 ```
 
 종료 코드: 0은 성공, 1은 일부 파일이 남음(재부팅 후 다시 실행), 2는 설치되어 있지 않음입니다.
@@ -48,11 +61,11 @@ WinSecAgent-Uninstall-0.3.1.exe /S /PURGE    # 화면 없이 제거, 보고서·
 ### 여러 PC에 배포 (무인 설치)
 
 ```
-WinSecAgent-Setup-0.3.1.exe /S
+SecurePC-Setup-0.5.0.exe /S
 ```
 
 `/S`로 실행하면 기본 구성 요소(에이전트, 매일 자동 진단)가 화면 없이 설치됩니다. GPO 시작 스크립트, Intune, SCCM 등으로 배포할 수 있습니다.
-일괄 제거는 위의 `WinSecAgent-Uninstall-0.3.1.exe /S`를 사용합니다.
+일괄 제거는 위의 `SecurePC-Uninstall-0.5.0.exe /S`를 사용합니다.
 
 ### 서명 관련
 
@@ -85,14 +98,14 @@ WinSecAgent-Setup-0.3.1.exe /S
 
 점수 이력은 `reports\history.json`에 최대 400회까지 보관합니다.
 
-트레이는 일반 사용자 권한으로 실행되며 보고서 폴더를 30초마다 확인합니다. 오류가 나면 `%LOCALAPPDATA%\WinSecAgent\tray.log`에 기록합니다.
+트레이는 일반 사용자 권한으로 실행되며 보고서 폴더를 30초마다 확인합니다. 오류가 나면 `%LOCALAPPDATA%\SecurePC\tray.log`에 기록합니다.
 
 ## 관리 서버 (관리자 페이지)
 
 여러 PC의 진단 결과를 한곳에 모아 보는 웹 페이지입니다. 설치 파일의 **"관리 서버 (관리자 페이지)"** 구성 요소를 선택하면 이 PC에 함께 설치됩니다.
 
 **처음 사용**
-1. 설치가 끝나면 브라우저에서 `http://127.0.0.1:8470`이 열립니다. 시작 메뉴 > WinSecAgent > **관리자 페이지**로도 열 수 있습니다.
+1. 설치가 끝나면 브라우저에서 `http://127.0.0.1:8470`이 열립니다. 시작 메뉴 > SecurePC > **관리자 페이지**로도 열 수 있습니다.
 2. 처음 한 번 관리자 계정(비밀번호 10자 이상)을 만듭니다. 계정은 서버가 설치된 PC에서만 만들 수 있습니다.
 3. 이 PC는 설치할 때 자동으로 첫 단말로 등록되고, 기존 진단 보고서(최대 30개)도 서버로 올라갑니다.
 
@@ -104,10 +117,10 @@ WinSecAgent-Setup-0.3.1.exe /S
 - **설정**: 등록 토큰, 자동 승인, 미접속 경고 기준, 비밀번호 변경, 감사 로그
 
 **동작 방식**
-- 에이전트는 진단이 끝나면 결과를 서버로 보냅니다. 또 5분마다(`\WinSecAgent\ServerSync` 작업) 서버에 접속해 원격 명령을 가져오고, 전송에 실패했던 보고서를 다시 보냅니다.
+- 에이전트는 진단이 끝나면 결과를 서버로 보냅니다. 또 5분마다(`\SecurePC\ServerSync` 작업) 서버에 접속해 원격 명령을 가져오고, 전송에 실패했던 보고서를 다시 보냅니다.
 - 서버에서 PC로 접속하지 않으므로 PC 쪽에 포트를 열 필요가 없습니다.
 - 원격 명령은 "지금 진단"과 "진단 시각 변경" 두 가지만 있습니다. 서버가 다른 명령을 보내도 에이전트는 실행하지 않습니다.
-- 서버는 Windows 시작 시 SYSTEM 권한으로 자동 실행됩니다(`\WinSecAgent\Server` 작업). DB는 `C:\ProgramData\WinSecAgent\server\server.db`(SQLite)이며 SYSTEM과 관리자만 읽을 수 있습니다.
+- 서버는 Windows 시작 시 SYSTEM 권한으로 자동 실행됩니다(`\SecurePC\Server` 작업). DB는 `C:\ProgramData\SecurePC\server\server.db`(SQLite)이며 SYSTEM과 관리자만 읽을 수 있습니다.
 - 단말별 상세 보고서는 최근 30개를 보관하고, 그보다 오래된 진단은 점수와 취약 항목 요약만 남깁니다.
 
 **보안**
@@ -119,34 +132,34 @@ WinSecAgent-Setup-0.3.1.exe /S
 **다른 PC 연결하기** (테스트 이후)
 1. 서버 PC에 HTTPS 인증서(PEM)를 준비하고 외부 접속용으로 다시 등록합니다. 다른 PC에는 HTTP로 열 수 없고, 에이전트도 HTTP 연결을 거부합니다.
    ```
-   "C:\Program Files\WinSecAgent\python\python.exe" "C:\Program Files\WinSecAgent\agent\server.py" install-task --host 0.0.0.0 --cert C:\certs\server.pem --key C:\certs\server.key
+   "C:\Program Files\SecurePC\python\python.exe" "C:\Program Files\SecurePC\agent\server.py" install-task --host 0.0.0.0 --cert C:\certs\server.pem --key C:\certs\server.key
    ```
 2. 서버 PC의 Windows 방화벽에서 TCP 8470 인바운드를 허용합니다.
 3. 대상 PC에 에이전트를 설치하고, 관리자 페이지 > 설정에 나오는 명령을 실행합니다.
    ```
-   "C:\Program Files\WinSecAgent\WinSecAgent.cmd" register --server https://서버주소:8470 --token 등록토큰 [--ca 서버CA.pem]
+   "C:\Program Files\SecurePC\SecurePC.cmd" register --server https://서버주소:8470 --token 등록토큰 [--ca 서버CA.pem]
    ```
 
 **명령**
 ```
-WinSecAgent register [--server URL] [--token 토큰]   # 서버에 등록 (같은 PC 서버면 옵션 생략 가능)
-WinSecAgent poll                                     # 지금 서버와 동기화
-WinSecAgent unregister                               # 서버 연결 해제
+SecurePC register [--server URL] [--token 토큰]   # 서버에 등록 (같은 PC 서버면 옵션 생략 가능)
+SecurePC poll                                     # 지금 서버와 동기화
+SecurePC unregister                               # 서버 연결 해제
 python server.py reset-admin                         # 관리자 비밀번호를 잊었을 때 (서버 PC에서 다시 계정 만들기)
 python server.py token                               # 등록 토큰 확인
 ```
 
 ## 명령줄 사용
 
-설치 폴더의 `WinSecAgent.cmd`를 관리자 명령 프롬프트에서 실행합니다.
+설치 폴더의 `SecurePC.cmd`를 관리자 명령 프롬프트에서 실행합니다.
 
 ```
-WinSecAgent scan              # 지금 진단 (보고서를 브라우저로 열기)
-WinSecAgent scan --offline    # 인터넷 조회 없이 진단 (.NET 최신 패치 확인 생략)
-WinSecAgent scan --quiet      # 화면 출력 없이 진단 (자동 진단이 쓰는 방식)
-WinSecAgent install --time 13:30   # 자동 진단 시각 변경
-WinSecAgent uninstall         # 자동 진단 해제
-WinSecAgent status            # 자동 진단 상태, 마지막 자동 실행 결과, 최근 점수 (관리자 권한에서 정확)
+SecurePC scan              # 지금 진단 (보고서를 브라우저로 열기)
+SecurePC scan --offline    # 인터넷 조회 없이 진단 (.NET 최신 패치 확인 생략)
+SecurePC scan --quiet      # 화면 출력 없이 진단 (자동 진단이 쓰는 방식)
+SecurePC install --time 13:30   # 자동 진단 시각 변경
+SecurePC uninstall         # 자동 진단 해제
+SecurePC status            # 자동 진단 상태, 마지막 자동 실행 결과, 최근 점수 (관리자 권한에서 정확)
 ```
 
 설치하지 않고 쓰려면: PC에 Python 3.9 이상을 설치하고 `run_as_admin.bat`을 실행합니다.
@@ -218,7 +231,7 @@ python build_installer.py
 ```
 
 필요한 것은 Python 3.9 이상과 NSIS(`makensis`)입니다. Windows에서는 nsis.sourceforge.io에서 설치하고, Ubuntu에서는 `apt install nsis`로 설치합니다.
-NuGet에서 Windows용 Python 3.12(x64)를 받아 내장하고 `dist\WinSecAgent-Setup-<버전>.exe`를 만듭니다. 버전은 `agent.py`의 `VERSION` 값을 따릅니다.
+NuGet에서 Windows용 Python 3.12(x64)를 받아 내장하고 `dist\SecurePC-Setup-<버전>.exe`를 만듭니다. 버전은 `agent.py`의 `VERSION` 값을 따릅니다.
 
 ## 구조
 

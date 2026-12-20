@@ -1,4 +1,4 @@
-﻿; WinSecAgent 설치 프로그램 (NSIS 3)
+﻿; SecurePC 설치 프로그램 (NSIS 3)
 ; 빌드: python build_installer.py  (makensis가 PATH에 있어야 함)
 Unicode true
 ManifestDPIAware true
@@ -11,10 +11,10 @@ SetCompressor /SOLID lzma
   !define STAGE "..\build\stage"
 !endif
 !ifndef OUTFILE
-  !define OUTFILE "..\dist\WinSecAgent-Setup-${VERSION}.exe"
+  !define OUTFILE "..\dist\SecurePC-Setup-${VERSION}.exe"
 !endif
-!define APP "WinSecAgent"
-!define APP_KO "WinSecAgent 보안 진단 에이전트"
+!define APP "SecurePC"
+!define APP_KO "SecurePC 보안 진단 에이전트"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP}"
 !define PY '"$INSTDIR\python\python.exe" -E -s "$INSTDIR\agent\agent.py"'
 !define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
@@ -25,16 +25,16 @@ SetCompressor /SOLID lzma
 ; 실행 중인 트레이 아이콘 종료 (현재 세션은 정상 종료, 다른 세션은 강제 종료)
 ; 백그라운드 작업(관리 서버, 서버 동기화)을 멈춘 뒤 파일을 교체합니다
 !macro StopTasks
-  nsExec::Exec 'schtasks /Change /TN "\WinSecAgent\Server" /DISABLE'
+  nsExec::Exec 'schtasks /Change /TN "\SecurePC\Server" /DISABLE'
   Pop $0
-  nsExec::Exec 'schtasks /End /TN "\WinSecAgent\Server"'
+  nsExec::Exec 'schtasks /End /TN "\SecurePC\Server"'
   Pop $0
-  nsExec::Exec 'schtasks /Change /TN "\WinSecAgent\ServerSync" /DISABLE'
+  nsExec::Exec 'schtasks /Change /TN "\SecurePC\ServerSync" /DISABLE'
   Pop $0
 !macroend
 
 !macro CloseTray
-  FindWindow $0 "WinSecAgentTrayWnd" ""
+  FindWindow $0 "SecurePCTrayWnd" ""
   ${If} $0 <> 0
     SendMessage $0 ${WM_CLOSE} 0 0
     Sleep 800
@@ -47,6 +47,7 @@ SetCompressor /SOLID lzma
 !include "x64.nsh"
 !include "LogicLib.nsh"
 !include "WinMessages.nsh"
+!include "migrate_wsa.nsh"
 
 Name "${APP_KO}"
 OutFile "${OUTFILE}"
@@ -100,8 +101,8 @@ FunctionEnd
 
 Function StartTrayAsUser
   ; 설치 프로그램은 관리자 권한이므로 탐색기를 통해 일반 사용자 권한으로 트레이를 실행합니다
-  ${If} ${FileExists} "$INSTDIR\WinSecAgent Tray.lnk"
-    Exec '"$WINDIR\explorer.exe" "$INSTDIR\WinSecAgent Tray.lnk"'
+  ${If} ${FileExists} "$INSTDIR\SecurePC Tray.lnk"
+    Exec '"$WINDIR\explorer.exe" "$INSTDIR\SecurePC Tray.lnk"'
   ${EndIf}
 FunctionEnd
 
@@ -109,7 +110,16 @@ Section "에이전트 (필수)" SecCore
   SectionIn RO
   !insertmacro StopTasks
   !insertmacro CloseTray
-  DeleteRegValue HKLM "${RUN_KEY}" "WinSecAgentTray"
+  DeleteRegValue HKLM "${RUN_KEY}" "SecurePCTray"
+  ; 0.4.0 이하(WinSecAgent)에서 업그레이드: 이전 버전을 멈추고, 데이터를 옮긴 뒤, 이전 설치를 지웁니다
+  !insertmacro FindWinSecAgent
+  ${If} $WsaDir != ""
+    !insertmacro StopWinSecAgent
+  ${EndIf}
+  !insertmacro CopyWinSecAgentData
+  ${If} $WsaDir != ""
+    !insertmacro RemoveWinSecAgent
+  ${EndIf}
   ; 업그레이드 시 이전 버전 파일 정리 (이전 설치가 확인될 때만)
   ${If} ${FileExists} "$INSTDIR\agent\agent.py"
     RMDir /r "$INSTDIR\python"
@@ -140,7 +150,7 @@ Section "에이전트 (필수)" SecCore
   CreateShortCut "$SMPROGRAMS\${APP}\최근 진단 보고서.lnk" "$APPDATA\${APP}\reports\latest.html" "" "$SYSDIR\shell32.dll" 70
   CreateShortCut "$SMPROGRAMS\${APP}\보고서 폴더.lnk" "$APPDATA\${APP}\reports"
   CreateShortCut "$SMPROGRAMS\${APP}\자동 진단 상태.lnk" "$INSTDIR\status.cmd" "" "$INSTDIR\icons\app.ico" 0
-  CreateShortCut "$SMPROGRAMS\${APP}\WinSecAgent 제거.lnk" "$INSTDIR\uninstall.exe"
+  CreateShortCut "$SMPROGRAMS\${APP}\SecurePC 제거.lnk" "$INSTDIR\uninstall.exe"
   Delete "$SMPROGRAMS\${APP}\제거.lnk"
   ; 0.3.0 이하가 공용 바탕 화면에 만든 바로 가기 정리 (이제 사용자 바탕 화면에 만듭니다)
   Delete "$DESKTOP\${APP} 보안 진단.lnk"
@@ -151,15 +161,15 @@ Section "매일 자동 진단 (09:00, SYSTEM)" SecTask
   nsExec::ExecToLog '${PY} install --time 09:00'
   Pop $0
   ${If} $0 != 0
-    MessageBox MB_ICONEXCLAMATION "자동 진단 등록에 실패했습니다 (코드 $0).$\r$\n나중에 관리자 명령 프롬프트에서 다음을 실행하세요:$\r$\n$\"$INSTDIR\WinSecAgent.cmd$\" install" /SD IDOK
+    MessageBox MB_ICONEXCLAMATION "자동 진단 등록에 실패했습니다 (코드 $0).$\r$\n나중에 관리자 명령 프롬프트에서 다음을 실행하세요:$\r$\n$\"$INSTDIR\SecurePC.cmd$\" install" /SD IDOK
   ${EndIf}
 SectionEnd
 
 Section "트레이 아이콘 (로그인 시 자동 실행)" SecTray
-  CreateShortCut "$INSTDIR\WinSecAgent Tray.lnk" "$INSTDIR\python\pythonw.exe" '-E -s "$INSTDIR\agent\tray.py"' "$INSTDIR\icons\app.ico" 0
+  CreateShortCut "$INSTDIR\SecurePC Tray.lnk" "$INSTDIR\python\pythonw.exe" '-E -s "$INSTDIR\agent\tray.py"' "$INSTDIR\icons\app.ico" 0
   CreateShortCut "$SMPROGRAMS\${APP}\트레이 아이콘 실행.lnk" "$INSTDIR\python\pythonw.exe" '-E -s "$INSTDIR\agent\tray.py"' "$INSTDIR\icons\app.ico" 0
   CreateShortCut "$SMPROGRAMS\${APP}\진단 현황 대시보드.lnk" "$APPDATA\${APP}\reports\dashboard.html" "" "$INSTDIR\icons\app.ico" 0
-  WriteRegStr HKLM "${RUN_KEY}" "WinSecAgentTray" '${TRAY_CMD}'
+  WriteRegStr HKLM "${RUN_KEY}" "SecurePCTray" '${TRAY_CMD}'
   Call StartTrayAsUser
 SectionEnd
 
@@ -189,9 +199,9 @@ Section /o "바탕 화면 바로 가기" SecDesktop
   SetShellVarContext current
   CreateShortCut "$DESKTOP\${APP} 보안 진단.lnk" "$INSTDIR\scan.cmd" "" "$INSTDIR\icons\app.ico" 0
   ${If} ${SectionIsSelected} ${SecServer}
-    WriteINIStr "$DESKTOP\WinSecAgent 관리자 페이지.url" "InternetShortcut" "URL" "${ADMIN_URL}"
-    WriteINIStr "$DESKTOP\WinSecAgent 관리자 페이지.url" "InternetShortcut" "IconFile" "$INSTDIR\icons\app.ico"
-    WriteINIStr "$DESKTOP\WinSecAgent 관리자 페이지.url" "InternetShortcut" "IconIndex" "0"
+    WriteINIStr "$DESKTOP\SecurePC 관리자 페이지.url" "InternetShortcut" "URL" "${ADMIN_URL}"
+    WriteINIStr "$DESKTOP\SecurePC 관리자 페이지.url" "InternetShortcut" "IconFile" "$INSTDIR\icons\app.ico"
+    WriteINIStr "$DESKTOP\SecurePC 관리자 페이지.url" "InternetShortcut" "IconIndex" "0"
   ${EndIf}
   SetShellVarContext all
 SectionEnd
@@ -204,13 +214,16 @@ Section "-마무리"
     Delete "$SMPROGRAMS\${APP}\관리자 페이지.url"
     DeleteRegValue HKLM "${UNINST_KEY}" "ServerInstalled"
   ${EndIf}
-  nsExec::Exec 'schtasks /Change /TN "\WinSecAgent\ServerSync" /ENABLE'
+  nsExec::Exec 'schtasks /Change /TN "\SecurePC\ServerSync" /ENABLE'
   Pop $0
 SectionEnd
 
 ; 이전에 관리 서버를 설치했다면 업그레이드할 때도 기본 선택 (섹션 정의 뒤에 있어야 함)
 Function RestoreServerChoice
   ReadRegStr $0 HKLM "${UNINST_KEY}" "ServerInstalled"
+  ${If} $0 != "1"
+    ReadRegStr $0 HKLM "${WSA_UNINST_KEY}" "ServerInstalled"   ; 0.4.0 이하(WinSecAgent)
+  ${EndIf}
   ${If} $0 == "1"
     SectionSetFlags ${SecServer} ${SF_SELECTED}
   ${EndIf}
@@ -229,7 +242,7 @@ Section "Uninstall"
   nsExec::ExecToLog '${SRV} uninstall-task'
   Pop $0
   !insertmacro CloseTray
-  DeleteRegValue HKLM "${RUN_KEY}" "WinSecAgentTray"
+  DeleteRegValue HKLM "${RUN_KEY}" "SecurePCTray"
   DetailPrint "자동 진단 등록 해제 중..."
   nsExec::ExecToLog '${PY} uninstall'
   Pop $0
@@ -238,19 +251,20 @@ Section "Uninstall"
   RMDir /r "$INSTDIR\icons"
   Delete "$INSTDIR\scan.cmd"
   Delete "$INSTDIR\status.cmd"
-  Delete "$INSTDIR\WinSecAgent.cmd"
+  Delete "$INSTDIR\SecurePC.cmd"
   Delete "$INSTDIR\README.md"
-  Delete "$INSTDIR\WinSecAgent Tray.lnk"
+  Delete "$INSTDIR\SecurePC Tray.lnk"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
   RMDir /r "$SMPROGRAMS\${APP}"
   Delete "$DESKTOP\${APP} 보안 진단.lnk"
   SetShellVarContext current
   Delete "$DESKTOP\${APP} 보안 진단.lnk"
-  Delete "$DESKTOP\WinSecAgent 관리자 페이지.url"
+  Delete "$DESKTOP\SecurePC 관리자 페이지.url"
   SetShellVarContext all
   DeleteRegKey HKLM "${UNINST_KEY}"
   MessageBox MB_YESNO|MB_ICONQUESTION "저장된 진단 보고서, 로그, 관리 서버 DB도 삭제할까요?$\r$\n($APPDATA\${APP})" /SD IDNO IDNO keep
     RMDir /r "$APPDATA\${APP}"
+    RMDir /r "$APPDATA\WinSecAgent"   ; 0.4.0 이하에서 옮겨 오고 남은 원본
   keep:
 SectionEnd

@@ -1,4 +1,4 @@
-"""WinSecAgent 트레이 아이콘 (작업 표시줄 알림 영역).
+"""SecurePC 트레이 아이콘 (작업 표시줄 알림 영역).
 
 로그인한 사용자 권한으로 실행되며 보고서 폴더를 지켜보다가 새 진단 결과가 생기면
 점수를 툴팁에 표시하고 알림 풍선을 띄웁니다. 추가 패키지 없이 Win32 API(ctypes)만 사용합니다.
@@ -17,8 +17,8 @@ from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent
 INSTALL_DIR = APP_DIR.parent
-APP_NAME = "WinSecAgent"
-WINDOW_CLASS = "WinSecAgentTrayWnd"   # 설치/제거 프로그램이 이 이름으로 창을 찾아 종료합니다
+APP_NAME = "SecurePC"
+WINDOW_CLASS = "SecurePCTrayWnd"   # 설치/제거 프로그램이 이 이름으로 창을 찾아 종료합니다
 POLL_MS = 30_000
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -340,7 +340,7 @@ def main() -> int:
         print("Windows에서만 실행할 수 있습니다.")
         return 2
     # 사용자 세션마다 하나만 실행
-    kernel32.CreateMutexW(None, False, "Local\\WinSecAgentTray")
+    kernel32.CreateMutexW(None, False, "Local\\SecurePCTray")
     if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
         return 0
     try:

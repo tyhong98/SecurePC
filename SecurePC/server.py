@@ -1,4 +1,4 @@
-"""WinSecAgent 관리 서버.
+"""SecurePC 관리 서버.
 
 에이전트가 보낸 진단 결과를 모아 관리자 웹 페이지(대시보드, 단말 관리)로 보여 줍니다.
 Python 표준 라이브러리만 사용하므로 에이전트에 내장된 Python으로 실행됩니다.
@@ -45,8 +45,8 @@ sys.path.insert(0, str(APP_DIR))
 from checks import CHECKS, ERROR, FAIL, NA, PASS, SEVERITY_LABEL, STATUS_LABEL, WARN, Result  # noqa: E402
 from report import CSS as REPORT_CSS, render as render_report  # noqa: E402
 
-VERSION = "0.4.0"
-APP_NAME = "WinSecAgent"
+VERSION = "0.5.0"
+APP_NAME = "SecurePC"
 DEFAULT_PORT = 8470
 SESSION_HOURS = 8
 MAX_BODY = 8 * 1024 * 1024
@@ -306,7 +306,7 @@ STATUS_KO = {"approved": "정상", "pending": "승인 대기", "blocked": "차�
 
 # ===================================================================== 핸들러
 class Handler(BaseHTTPRequestHandler):
-    server_version = "WinSecAgentServer"
+    server_version = "SecurePCServer"
     sys_version = ""
 
     # ------------------------------------------------------------ 공통 응답
@@ -380,7 +380,7 @@ class Handler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------ 세션
     def session(self):
         ck = SimpleCookie(self.headers.get("Cookie") or "")
-        tok = ck.get("wsa_session")
+        tok = ck.get("spc_session")
         if not tok:
             return None
         with self.server.db.tx() as c:
@@ -391,7 +391,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def cookie(self, value: str, max_age: int) -> str:
         secure = "; Secure" if self.server.tls else ""
-        return f"wsa_session={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}"
+        return f"spc_session={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}"
 
     def host_allowed(self) -> bool:
         """DNS 리바인딩 방지: 이 PC 전용(127.0.0.1)으로 열었으면 Host가 이 PC 주소일 때만 응답."""
@@ -471,7 +471,7 @@ class Handler(BaseHTTPRequestHandler):
                             for key, href, label in (("dash", "/", "대시보드"), ("dev", "/devices", "단말"),
                                                      ("set", "/settings", "설정")))
             nav = (f'<nav class="nav"><div class="in"><a class="brand" href="/"><img src="/static/logo.png" alt="">'
-                   f'WinSecAgent 관리</a>{links}<span class="sp"></span><span class="sub" style="color:#94a3b8">'
+                   f'SecurePC 관리</a>{links}<span class="sp"></span><span class="sub" style="color:#94a3b8">'
                    f'{e(sess["username"])}</span><form method="post" action="/logout">{self.csrf()}'
                    f'<button>로그아웃</button></form></div></nav>')
         flash = ""
@@ -480,7 +480,7 @@ class Handler(BaseHTTPRequestHandler):
         elif self.query.get("err"):
             flash = f'<div class="flash err">{e(self.query["err"])}</div>'
         return (f'<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">'
-                f'<meta name="viewport" content="width=device-width,initial-scale=1"><title>{e(title)} - WinSecAgent 관리</title>'
+                f'<meta name="viewport" content="width=device-width,initial-scale=1"><title>{e(title)} - SecurePC 관리</title>'
                 f'<link rel="stylesheet" href="/static/app.css"><link rel="icon" href="/static/logo.png"></head>'
                 f'<body>{nav}<main class="wrap">{flash}{body}</main><script src="/static/app.js"></script></body></html>')
 
@@ -616,7 +616,7 @@ def login_get(h: Handler):
     with h.server.db.tx() as c:
         if not c.execute("SELECT 1 FROM admins LIMIT 1").fetchone():
             return h.redirect("/setup")
-    return h.html(h.page("로그인", """<div class="login card"><h1>WinSecAgent 관리</h1>
+    return h.html(h.page("로그인", """<div class="login card"><h1>SecurePC 관리</h1>
 <form method="post" action="/login"><label>아이디</label><input name="username" required autocomplete="username" autofocus>
 <label>비밀번호</label><input name="password" type="password" required autocomplete="current-password">
 <button class="btn">로그인</button></form></div>"""))
@@ -649,9 +649,9 @@ def login_post(h: Handler):
 
 def logout_post(h: Handler):
     ck = SimpleCookie(h.headers.get("Cookie") or "")
-    if ck.get("wsa_session"):
+    if ck.get("spc_session"):
         with h.server.db.tx() as c:
-            c.execute("DELETE FROM sessions WHERE token_hash=?", (sha256(ck["wsa_session"].value),))
+            c.execute("DELETE FROM sessions WHERE token_hash=?", (sha256(ck["spc_session"].value),))
     return h.redirect("/login", {"Set-Cookie": h.cookie("", 0)})
 
 
@@ -807,7 +807,7 @@ def export_csv(h: Handler):
                     d["grade"], d["fail"], d["warn"], " ".join(json.loads(d["fail_ids"] or "[]")),
                     d["last_report"], d["last_seen"], d["agent_version"]])
     body = ("\ufeff" + buf.getvalue()).encode("utf-8")   # BOM: 엑셀에서 한글이 깨지지 않도록
-    fname = f"winsecagent_devices_{datetime.now():%Y%m%d}.csv"
+    fname = f"securepc_devices_{datetime.now():%Y%m%d}.csv"
     h.send_body(200, "text/csv; charset=utf-8", body, {"Content-Disposition": f'attachment; filename="{fname}"'})
 
 
@@ -980,7 +980,7 @@ def settings_page(h: Handler):
     body = f"""<header><div><h1>설정</h1></div></header>
 <section class="card"><h2>에이전트 등록</h2>
 <p>다른 PC의 에이전트를 이 서버에 연결하려면 그 PC의 관리자 명령 프롬프트에서 다음을 실행하세요.</p>
-<pre class="fix">"C:\\Program Files\\WinSecAgent\\WinSecAgent.cmd" register --server {e(scheme)}://{e(host)} --token {e(token)}</pre>
+<pre class="fix">"C:\\Program Files\\SecurePC\\SecurePC.cmd" register --server {e(scheme)}://{e(host)} --token {e(token)}</pre>
 <p>등록 토큰: <code class="tok">{e(token)}</code></p>
 <form class="inline" method="post" action="/settings/token" data-confirm="새 토큰을 만들면 기존 토큰으로는 새 단말을 등록할 수 없습니다. 이미 등록된 단말은 영향 없습니다.">{cs}
 <button class="btn ghost">토큰 새로 만들기</button></form>
@@ -996,7 +996,7 @@ def settings_page(h: Handler):
 <button class="btn">변경</button></form></section>
 <section class="card"><h2>감사 로그 (최근 50건)</h2><div class="scroll"><table class="list"><thead><tr><th>시각</th><th>주체</th><th>활동</th><th>내용</th><th>IP</th></tr></thead>
 <tbody>{rows}</tbody></table></div></section>
-<p class="note">WinSecAgent 관리 서버 {VERSION} · DB: {e(h.server.db.path)}</p>"""
+<p class="note">SecurePC 관리 서버 {VERSION} · DB: {e(h.server.db.path)}</p>"""
     return h.html(h.page("설정", body, "set"))
 
 
@@ -1030,7 +1030,7 @@ def settings_password(h: Handler):
             return h.redirect("/settings?" + urlencode({"err": "새 비밀번호가 10자 미만이거나 확인과 다릅니다."}))
         c.execute("UPDATE admins SET pw=? WHERE username=?", (hash_password(f["new"]), user))
         c.execute("DELETE FROM sessions WHERE username=? AND token_hash!=?",
-                  (user, sha256(SimpleCookie(h.headers.get("Cookie"))["wsa_session"].value)))
+                  (user, sha256(SimpleCookie(h.headers.get("Cookie"))["spc_session"].value)))
         DB.audit(c, user, "비밀번호 변경", "", h.ip)
     return h.redirect("/settings?" + urlencode({"ok": "비밀번호를 변경했습니다."}))
 
@@ -1143,9 +1143,9 @@ def install_task(port: int, host: str, cert=None, key=None, allowed=None) -> int
             "-ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) "
             "-MultipleInstances IgnoreNew;"
             "$p=New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest;"
-            "Register-ScheduledTask -TaskPath '\\WinSecAgent\\' -TaskName 'Server' -Action $a -Trigger $t -Settings $s "
-            "-Principal $p -Description 'WinSecAgent 관리 서버' -Force | Out-Null;"
-            "Start-ScheduledTask -TaskPath '\\WinSecAgent\\' -TaskName 'Server'")
+            "Register-ScheduledTask -TaskPath '\\SecurePC\\' -TaskName 'Server' -Action $a -Trigger $t -Settings $s "
+            "-Principal $p -Description 'SecurePC 관리 서버' -Force | Out-Null;"
+            "Start-ScheduledTask -TaskPath '\\SecurePC\\' -TaskName 'Server'")
     if r.returncode:
         print("등록 실패 (관리자 권한 필요):", r.stderr.strip()[:300])
         return 1
@@ -1154,15 +1154,15 @@ def install_task(port: int, host: str, cert=None, key=None, allowed=None) -> int
 
 
 def uninstall_task() -> int:
-    _ps("Stop-ScheduledTask -TaskPath '\\WinSecAgent\\' -TaskName 'Server' -ErrorAction SilentlyContinue;"
-        "Unregister-ScheduledTask -TaskPath '\\WinSecAgent\\' -TaskName 'Server' -Confirm:$false -ErrorAction SilentlyContinue")
+    _ps("Stop-ScheduledTask -TaskPath '\\SecurePC\\' -TaskName 'Server' -ErrorAction SilentlyContinue;"
+        "Unregister-ScheduledTask -TaskPath '\\SecurePC\\' -TaskName 'Server' -Confirm:$false -ErrorAction SilentlyContinue")
     print("관리 서버 자동 실행을 해제했습니다.")
     return 0
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(prog="server.py", description="WinSecAgent 관리 서버")
-    ap.add_argument("--data", type=Path, default=None, help="데이터 폴더 (기본: ProgramData\\WinSecAgent\\server)")
+    ap = argparse.ArgumentParser(prog="server.py", description="SecurePC 관리 서버")
+    ap.add_argument("--data", type=Path, default=None, help="데이터 폴더 (기본: ProgramData\\SecurePC\\server)")
     sub = ap.add_subparsers(dest="cmd")
     r = sub.add_parser("run", help="서버 실행")
     r.add_argument("--host", default="127.0.0.1")
@@ -1219,7 +1219,7 @@ def main(argv=None) -> int:
         print("※ 경고: 외부에 HTTP로 열면 진단 정보와 로그인 정보가 암호화되지 않습니다. --cert/--key 사용을 권장합니다.")
     srv = make_server(a.host, a.port, data, a.cert, a.key, a.quiet, a.allowed_host)
     scheme = "https" if a.cert else "http"
-    print(f"WinSecAgent 관리 서버 {VERSION}: {scheme}://{a.host}:{a.port}  (DB: {srv.db.path})")
+    print(f"SecurePC 관리 서버 {VERSION}: {scheme}://{a.host}:{a.port}  (DB: {srv.db.path})")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
