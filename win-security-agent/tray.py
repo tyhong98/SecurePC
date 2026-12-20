@@ -1,0 +1,355 @@
+"""WinSecAgent 트레이 아이콘 (작업 표시줄 알림 영역).
+
+로그인한 사용자 권한으로 실행되며 보고서 폴더를 지켜보다가 새 진단 결과가 생기면
+점수를 툴팁에 표시하고 알림 풍선을 띄웁니다. 추가 패키지 없이 Win32 API(ctypes)만 사용합니다.
+
+실행: pythonw.exe -E -s tray.py
+"""
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import sys
+import traceback
+from ctypes import wintypes as W
+from pathlib import Path
+
+APP_DIR = Path(__file__).resolve().parent
+INSTALL_DIR = APP_DIR.parent
+APP_NAME = "WinSecAgent"
+WINDOW_CLASS = "WinSecAgentTrayWnd"   # 설치/제거 프로그램이 이 이름으로 창을 찾아 종료합니다
+POLL_MS = 30_000
+
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+LRESULT = ctypes.c_ssize_t
+WNDPROC = ctypes.WINFUNCTYPE(LRESULT, W.HWND, W.UINT, W.WPARAM, W.LPARAM)
+
+WM_DESTROY, WM_CLOSE, WM_COMMAND, WM_TIMER = 0x0002, 0x0010, 0x0111, 0x0113
+WM_USER, WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_RBUTTONUP = 0x0400, 0x0202, 0x0203, 0x0205
+WM_TRAY = WM_USER + 20
+NIN_BALLOONUSERCLICK = WM_USER + 5
+NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
+NIF_MESSAGE, NIF_ICON, NIF_TIP, NIF_INFO = 0x1, 0x2, 0x4, 0x10
+NIIF_INFO, NIIF_WARNING = 0x1, 0x2
+MF_STRING, MF_GRAYED, MF_SEPARATOR = 0x0, 0x1, 0x800
+TPM_RIGHTBUTTON, TPM_NONOTIFY, TPM_RETURNCMD = 0x2, 0x80, 0x100
+IDI_SHIELD, IDI_WARNING = 32518, 32515
+ERROR_ALREADY_EXISTS = 183
+SW_SHOWNORMAL = 1
+
+CMD_DASHBOARD, CMD_REPORT, CMD_SCAN, CMD_FOLDER = 1, 2, 3, 4
+IMAGE_ICON, LR_LOADFROMFILE, SM_CXSMICON, SM_CYSMICON = 1, 0x10, 49, 50
+ICON_DIR = INSTALL_DIR / "icons"
+
+
+class WNDCLASSEXW(ctypes.Structure):
+    _fields_ = [("cbSize", W.UINT), ("style", W.UINT), ("lpfnWndProc", WNDPROC),
+                ("cbClsExtra", ctypes.c_int), ("cbWndExtra", ctypes.c_int), ("hInstance", W.HINSTANCE),
+                ("hIcon", W.HICON), ("hCursor", W.HANDLE), ("hbrBackground", W.HBRUSH),
+                ("lpszMenuName", W.LPCWSTR), ("lpszClassName", W.LPCWSTR), ("hIconSm", W.HICON)]
+
+
+class GUID(ctypes.Structure):
+    _fields_ = [("Data1", ctypes.c_ulong), ("Data2", ctypes.c_ushort), ("Data3", ctypes.c_ushort),
+                ("Data4", ctypes.c_ubyte * 8)]
+
+
+class NOTIFYICONDATAW(ctypes.Structure):
+    _fields_ = [("cbSize", W.DWORD), ("hWnd", W.HWND), ("uID", W.UINT), ("uFlags", W.UINT),
+                ("uCallbackMessage", W.UINT), ("hIcon", W.HICON), ("szTip", W.WCHAR * 128),
+                ("dwState", W.DWORD), ("dwStateMask", W.DWORD), ("szInfo", W.WCHAR * 256),
+                ("uTimeoutOrVersion", W.UINT), ("szInfoTitle", W.WCHAR * 64), ("dwInfoFlags", W.DWORD),
+                ("guidItem", GUID), ("hBalloonIcon", W.HICON)]
+
+
+def _sig(fn, restype, *argtypes):
+    fn.restype, fn.argtypes = restype, list(argtypes)
+
+
+_sig(user32.DefWindowProcW, LRESULT, W.HWND, W.UINT, W.WPARAM, W.LPARAM)
+_sig(user32.RegisterClassExW, W.ATOM, ctypes.POINTER(WNDCLASSEXW))
+_sig(user32.CreateWindowExW, W.HWND, W.DWORD, W.LPCWSTR, W.LPCWSTR, W.DWORD, ctypes.c_int, ctypes.c_int,
+     ctypes.c_int, ctypes.c_int, W.HWND, W.HMENU, W.HINSTANCE, W.LPVOID)
+_sig(user32.DestroyWindow, W.BOOL, W.HWND)
+_sig(user32.LoadIconW, W.HICON, W.HINSTANCE, ctypes.c_void_p)
+_sig(user32.LoadImageW, W.HANDLE, W.HINSTANCE, W.LPCWSTR, W.UINT, ctypes.c_int, ctypes.c_int, W.UINT)
+_sig(user32.GetSystemMetrics, ctypes.c_int, ctypes.c_int)
+_sig(user32.CreatePopupMenu, W.HMENU)
+_sig(user32.AppendMenuW, W.BOOL, W.HMENU, W.UINT, ctypes.c_size_t, W.LPCWSTR)
+_sig(user32.SetMenuDefaultItem, W.BOOL, W.HMENU, W.UINT, W.UINT)
+_sig(user32.TrackPopupMenu, W.BOOL, W.HMENU, W.UINT, ctypes.c_int, ctypes.c_int, ctypes.c_int, W.HWND,
+     ctypes.c_void_p)
+_sig(user32.DestroyMenu, W.BOOL, W.HMENU)
+_sig(user32.GetCursorPos, W.BOOL, ctypes.POINTER(W.POINT))
+_sig(user32.SetForegroundWindow, W.BOOL, W.HWND)
+_sig(user32.PostMessageW, W.BOOL, W.HWND, W.UINT, W.WPARAM, W.LPARAM)
+_sig(user32.SetTimer, ctypes.c_size_t, W.HWND, ctypes.c_size_t, W.UINT, ctypes.c_void_p)
+_sig(user32.GetMessageW, W.BOOL, ctypes.POINTER(W.MSG), W.HWND, W.UINT, W.UINT)
+_sig(user32.TranslateMessage, W.BOOL, ctypes.POINTER(W.MSG))
+_sig(user32.DispatchMessageW, LRESULT, ctypes.POINTER(W.MSG))
+_sig(user32.PostQuitMessage, None, ctypes.c_int)
+_sig(user32.RegisterWindowMessageW, W.UINT, W.LPCWSTR)
+_sig(shell32.Shell_NotifyIconW, W.BOOL, W.DWORD, ctypes.POINTER(NOTIFYICONDATAW))
+_sig(shell32.ShellExecuteW, ctypes.c_void_p, W.HWND, W.LPCWSTR, W.LPCWSTR, W.LPCWSTR, W.LPCWSTR, ctypes.c_int)
+_sig(kernel32.GetModuleHandleW, W.HMODULE, W.LPCWSTR)
+_sig(kernel32.CreateMutexW, W.HANDLE, ctypes.c_void_p, W.BOOL, W.LPCWSTR)
+
+
+def reports_dir() -> Path:
+    pf = [os.environ.get(k) for k in ("ProgramFiles", "ProgramW6432", "ProgramFiles(x86)")]
+    if any(p and str(APP_DIR).lower().startswith(p.lower()) for p in pf):
+        return Path(os.environ.get("ProgramData", r"C:\ProgramData")) / APP_NAME / "reports"
+    return APP_DIR / "reports"
+
+
+def _log_error():
+    try:
+        d = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / APP_NAME
+        d.mkdir(parents=True, exist_ok=True)
+        with open(d / "tray.log", "a", encoding="utf-8") as f:
+            f.write(traceback.format_exc() + "\n")
+    except OSError:
+        pass
+
+
+class Tray:
+    def __init__(self):
+        self.reports = reports_dir()
+        self.state = None          # latest.json 요약
+        self.mtime = None
+        self.hinst = kernel32.GetModuleHandleW(None)
+        self.icons = {k: self._load_icon(k) for k in ("ok", "warn", "fail", "none")}
+        self._wndproc = WNDPROC(self._proc)   # 참조를 유지해야 콜백이 해제되지 않습니다
+        wc = WNDCLASSEXW(cbSize=ctypes.sizeof(WNDCLASSEXW), lpfnWndProc=self._wndproc,
+                         hInstance=self.hinst, lpszClassName=WINDOW_CLASS)
+        user32.RegisterClassExW(ctypes.byref(wc))
+        self.hwnd = user32.CreateWindowExW(0, WINDOW_CLASS, APP_NAME, 0, 0, 0, 0, 0, None, None, self.hinst, None)
+        self.msg_taskbar = user32.RegisterWindowMessageW("TaskbarCreated")
+        self.nid = NOTIFYICONDATAW(cbSize=ctypes.sizeof(NOTIFYICONDATAW), hWnd=self.hwnd, uID=1,
+                                   uCallbackMessage=WM_TRAY)
+        self._load(first=True)
+        self._add_icon()
+        user32.SetTimer(self.hwnd, 1, POLL_MS, None)
+
+    # ------------------------------------------------------------ 데이터
+    def _load(self, first=False):
+        path = self.reports / "latest.json"
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            self.state, self.mtime = None, None
+            return False
+        if mtime == self.mtime:
+            return False
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False   # 진단이 파일을 쓰는 중일 수 있으니 다음 주기에 다시 읽습니다
+        prev = self.state
+        s = data.get("summary", {})
+        self.state = {
+            "score": s.get("score"), "grade": s.get("grade"), "counts": s.get("counts", {}),
+            "time": data.get("meta", {}).get("generated_at", ""),
+            "fail": [r["id"] for r in data.get("results", []) if r.get("status") == "FAIL"],
+            "titles": {r["id"]: r.get("title", "") for r in data.get("results", [])},
+        }
+        self.mtime = mtime
+        self.state["prev"] = self._prev_from_history()
+        if not first:
+            self._notify_new()
+        return True
+
+    def _prev_from_history(self):
+        """history.json에서 직전 진단 기록 (점수, 취약 항목)."""
+        try:
+            h = json.loads((self.reports / "history.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return h[-2] if isinstance(h, list) and len(h) > 1 else None
+
+    def _delta(self):
+        p = self.state.get("prev") if self.state else None
+        if not p or p.get("score") is None or self.state["score"] is None:
+            return None
+        return self.state["score"] - p["score"]
+
+    def _tip(self) -> str:
+        if not self.state:
+            return f"{APP_NAME}\n아직 진단 결과가 없습니다"
+        s, c = self.state, self.state["counts"]
+        return (f"{APP_NAME} · {s['score']}점 ({s['grade']})\n"
+                f"취약 {c.get('FAIL', 0)} · 주의 {c.get('WARN', 0)}\n{s['time']}")[:127]
+
+    # ------------------------------------------------------------ 아이콘
+    @staticmethod
+    def _load_icon(state):
+        """icons/tray_<state>.ico (점수 게이지). 파일이 없으면 Windows 기본 아이콘을 씁니다."""
+        path = ICON_DIR / f"tray_{state}.ico"
+        if path.exists():
+            cx, cy = user32.GetSystemMetrics(SM_CXSMICON), user32.GetSystemMetrics(SM_CYSMICON)
+            h = user32.LoadImageW(None, str(path), IMAGE_ICON, cx, cy, LR_LOADFROMFILE)
+            if h:
+                return h
+        return user32.LoadIconW(None, IDI_WARNING if state in ("warn", "fail") else IDI_SHIELD)
+
+    def _status(self) -> str:
+        """취약 항목이 있으면 fail, 주의 항목이 있거나 75점 미만이면 warn, 그 외 ok."""
+        if not self.state:
+            return "none"
+        c = self.state["counts"]
+        if c.get("FAIL", 0):
+            return "fail"
+        if c.get("WARN", 0) or (self.state["score"] or 0) < 75:
+            return "warn"
+        return "ok"
+
+    def _icon(self):
+        return self.icons[self._status()]
+
+    def _add_icon(self):
+        self.nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+        self.nid.hIcon = self._icon()
+        self.nid.szTip = self._tip()
+        if not shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(self.nid)):
+            shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(self.nid))
+
+    def _update_icon(self):
+        self.nid.uFlags = NIF_ICON | NIF_TIP
+        self.nid.hIcon = self._icon()
+        self.nid.szTip = self._tip()
+        shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(self.nid))
+
+    def balloon(self, title: str, text: str, warn=False):
+        self.nid.uFlags = NIF_INFO
+        self.nid.szInfoTitle = title[:63]
+        self.nid.szInfo = text[:255]
+        self.nid.dwInfoFlags = NIIF_WARNING if warn else NIIF_INFO
+        shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(self.nid))
+
+    def _notify_new(self):
+        s, c = self.state, self.state["counts"]
+        text = f"취약 {c.get('FAIL', 0)} · 주의 {c.get('WARN', 0)} · 양호 {c.get('PASS', 0)}"
+        warn = False
+        prev, d = s.get("prev"), self._delta()
+        if d is not None:
+            text += f"\n이전 대비 {'+' if d > 0 else ''}{d}점"
+            warn = d < 0
+            new_fail = [i for i in s["fail"] if i not in prev.get("fail", [])]
+            if new_fail:
+                warn = True
+                text += "\n새 취약: " + ", ".join(f"{i} {s['titles'].get(i, '')}" for i in new_fail[:3])
+        self.balloon(f"보안 진단 완료: {s['score']}점 ({s['grade']})", text, warn)
+
+    # ------------------------------------------------------------ 메뉴
+    def _menu(self):
+        m = user32.CreatePopupMenu()
+        if self.state:
+            s, c = self.state, self.state["counts"]
+            line1 = f"보안 점수 {s['score']}점 (등급 {s['grade']})"
+            d = self._delta()
+            if d is not None:
+                line1 += f" · 이전 대비 {'+' if d > 0 else ''}{d}점"
+            user32.AppendMenuW(m, MF_STRING | MF_GRAYED, 0, line1)
+            user32.AppendMenuW(m, MF_STRING | MF_GRAYED, 0,
+                               f"취약 {c.get('FAIL', 0)} · 주의 {c.get('WARN', 0)} · 양호 {c.get('PASS', 0)}")
+            user32.AppendMenuW(m, MF_STRING | MF_GRAYED, 0, f"마지막 진단 {s['time']}")
+        else:
+            user32.AppendMenuW(m, MF_STRING | MF_GRAYED, 0, "아직 진단 결과가 없습니다")
+        user32.AppendMenuW(m, MF_SEPARATOR, 0, None)
+        user32.AppendMenuW(m, MF_STRING, CMD_DASHBOARD, "진단 현황 대시보드 (점수 이력)")
+        user32.AppendMenuW(m, MF_STRING, CMD_REPORT, "최근 상세 보고서")
+        user32.AppendMenuW(m, MF_STRING, CMD_SCAN, "지금 진단 (관리자 권한)")
+        user32.AppendMenuW(m, MF_STRING, CMD_FOLDER, "보고서 폴더 열기")
+        user32.SetMenuDefaultItem(m, CMD_DASHBOARD, 0)
+        pt = W.POINT()
+        user32.GetCursorPos(ctypes.byref(pt))
+        user32.SetForegroundWindow(self.hwnd)
+        cmd = user32.TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0,
+                                    self.hwnd, None)
+        user32.DestroyMenu(m)
+        user32.PostMessageW(self.hwnd, 0, 0, 0)
+        if cmd:
+            self._command(cmd)
+
+    def _open(self, path: Path, missing_msg: str):
+        if path.exists():
+            shell32.ShellExecuteW(None, "open", str(path), None, None, SW_SHOWNORMAL)
+        else:
+            self.balloon(APP_NAME, missing_msg)
+
+    def _command(self, cmd):
+        if cmd == CMD_DASHBOARD:
+            dash = self.reports / "dashboard.html"
+            self._open(dash if dash.exists() else self.reports / "latest.html",
+                       "아직 진단 결과가 없습니다. '지금 진단'을 실행하세요.")
+        elif cmd == CMD_REPORT:
+            self._open(self.reports / "latest.html", "아직 진단 결과가 없습니다. '지금 진단'을 실행하세요.")
+        elif cmd == CMD_SCAN:
+            scan = INSTALL_DIR / "scan.cmd"
+            if scan.exists():
+                shell32.ShellExecuteW(None, "open", str(scan), None, str(INSTALL_DIR), SW_SHOWNORMAL)
+                self.balloon(APP_NAME, "진단을 시작했습니다. 끝나면 알려 드립니다.")
+            else:
+                self.balloon(APP_NAME, "scan.cmd를 찾을 수 없습니다.", warn=True)
+        elif cmd == CMD_FOLDER:
+            self._open(self.reports, "보고서 폴더가 아직 없습니다.")
+
+    # ------------------------------------------------------------ 메시지
+    def _proc(self, hwnd, msg, wparam, lparam):
+        try:
+            if msg == WM_TRAY:
+                event = lparam & 0xFFFF
+                if event == WM_RBUTTONUP:
+                    self._menu()
+                elif event in (WM_LBUTTONDBLCLK, NIN_BALLOONUSERCLICK):
+                    self._command(CMD_DASHBOARD)
+                elif event == WM_LBUTTONUP:
+                    self._menu()
+                return 0
+            if msg == WM_TIMER:
+                if self._load():
+                    self._update_icon()
+                return 0
+            if msg == self.msg_taskbar:      # 탐색기가 다시 시작되면 아이콘을 다시 등록
+                self._add_icon()
+                return 0
+            if msg == WM_CLOSE:   # 메뉴에는 종료가 없고, 설치/제거 프로그램이 이 메시지로 종료합니다
+                user32.DestroyWindow(hwnd)
+                return 0
+            if msg == WM_DESTROY:
+                shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self.nid))
+                user32.PostQuitMessage(0)
+                return 0
+        except Exception:
+            _log_error()
+        return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    def run(self):
+        msg = W.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+
+
+def main() -> int:
+    if os.name != "nt":
+        print("Windows에서만 실행할 수 있습니다.")
+        return 2
+    # 사용자 세션마다 하나만 실행
+    kernel32.CreateMutexW(None, False, "Local\\WinSecAgentTray")
+    if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
+        return 0
+    try:
+        Tray().run()
+    except Exception:
+        _log_error()
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

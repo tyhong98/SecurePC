@@ -1,0 +1,10 @@
+# 빌드 결과물 (python build_installer.py 로 다시 만들 수 있음)
+build/
+dist/
+__pycache__/
+*.pyc
+# 로컬 실행 시 생기는 보고서와 로그
+reports/
+agent.log
+server_data/
+config/
