@@ -32,7 +32,7 @@ from collector import Collector, CollectorError
 from report import render, render_dashboard
 import client
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 APP_NAME = "SecurePC"
 TASK_PATH = "\\SecurePC\\"
 TASK_NAME = "DailyScan"
@@ -443,6 +443,9 @@ def local_token() -> str | None:
     p = data_dir() / "server" / "enroll_token.txt"
     try:
         return p.read_text(encoding="utf-8").strip() or None
+    except PermissionError:
+        log.error("관리 서버 등록 토큰을 읽을 수 없습니다(권한 거부): %s. 관리자 권한으로 실행하세요.", p)
+        return None
     except OSError:
         return None
 

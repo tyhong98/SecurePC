@@ -120,6 +120,10 @@ Section "에이전트 (필수)" SecCore
   ${If} $WsaDir != ""
     !insertmacro RemoveWinSecAgent
   ${EndIf}
+  ; 단말 키와 관리 서버 DB 폴더 권한 확인과 복구 (0.5.0에서 망가진 권한도 고칩니다)
+  ${If} ${FileExists} "$APPDATA\${APP}\*.*"
+    !insertmacro RepairDataAcl
+  ${EndIf}
   ; 업그레이드 시 이전 버전 파일 정리 (이전 설치가 확인될 때만)
   ${If} ${FileExists} "$INSTDIR\agent\agent.py"
     RMDir /r "$INSTDIR\python"
@@ -175,10 +179,11 @@ SectionEnd
 
 Section /o "관리 서버 (관리자 페이지)" SecServer
   DetailPrint "관리 서버를 설치하는 중..."
+  WriteRegStr HKLM "${UNINST_KEY}" "ServerInstalled" "1"   ; 등록에 실패해도 다음 업그레이드에서 다시 선택되도록
   nsExec::ExecToLog '${SRV} install-task'
   Pop $0
   ${If} $0 != 0
-    MessageBox MB_ICONEXCLAMATION "관리 서버 등록에 실패했습니다 (코드 $0).$\r$\n관리자 명령 프롬프트에서 다음을 실행하세요:$\r$\n$\"$INSTDIR\python\python.exe$\" $\"$INSTDIR\agent\server.py$\" install-task" /SD IDOK
+    MessageBox MB_ICONEXCLAMATION "관리 서버 등록에 실패했습니다 (코드 $0).$\r$\n자세한 원인은 설치 화면의 '자세히 보기'에 있습니다.$\r$\n관리자 명령 프롬프트에서 다음을 실행하세요:$\r$\n$\"$INSTDIR\python\python.exe$\" $\"$INSTDIR\agent\server.py$\" install-task" /SD IDOK
   ${Else}
     DetailPrint "이 PC의 에이전트를 관리 서버에 등록하는 중..."
     nsExec::ExecToLog '${PY} register --retry 10'
@@ -186,7 +191,6 @@ Section /o "관리 서버 (관리자 페이지)" SecServer
     WriteINIStr "$SMPROGRAMS\${APP}\관리자 페이지.url" "InternetShortcut" "URL" "${ADMIN_URL}"
     WriteINIStr "$SMPROGRAMS\${APP}\관리자 페이지.url" "InternetShortcut" "IconFile" "$INSTDIR\icons\app.ico"
     WriteINIStr "$SMPROGRAMS\${APP}\관리자 페이지.url" "InternetShortcut" "IconIndex" "0"
-    WriteRegStr HKLM "${UNINST_KEY}" "ServerInstalled" "1"
     ; 일반 사용자 권한 브라우저로 관리자 페이지 열기 (처음이면 계정 만들기 화면)
     ${IfNot} ${Silent}
       Exec '"$WINDIR\explorer.exe" "${ADMIN_URL}"'

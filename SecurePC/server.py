@@ -45,7 +45,7 @@ sys.path.insert(0, str(APP_DIR))
 from checks import CHECKS, ERROR, FAIL, NA, PASS, SEVERITY_LABEL, STATUS_LABEL, WARN, Result  # noqa: E402
 from report import CSS as REPORT_CSS, render as render_report  # noqa: E402
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 APP_NAME = "SecurePC"
 DEFAULT_PORT = 8470
 SESSION_HOURS = 8
@@ -102,11 +102,13 @@ def restrict_acl(path: Path):
             pass
         return
     try:
-        subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F",
-                        "*S-1-5-32-544:(OI)(CI)F", "/Q"], capture_output=True, timeout=60,
-                       creationflags=subprocess.CREATE_NO_WINDOW)
-    except (OSError, subprocess.SubprocessError):
-        pass
+        r = subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F",
+                            "*S-1-5-32-544:(OI)(CI)F", "/Q"], capture_output=True, timeout=60,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+        if r.returncode:
+            print(f"경고: {path} 권한 설정 실패 (icacls 코드 {r.returncode})", file=sys.stderr)
+    except (OSError, subprocess.SubprocessError) as ex:
+        print(f"경고: {path} 권한 설정 실패: {ex}", file=sys.stderr)
 
 
 # ======================================================================= DB
@@ -1106,8 +1108,17 @@ def write_token_file(db: DB):
 def open_db(data: Path) -> DB:
     data.mkdir(parents=True, exist_ok=True)
     restrict_acl(data)
-    db = DB(data / "server.db")
-    write_token_file(db)
+    try:
+        db = DB(data / "server.db")
+        write_token_file(db)
+    except (sqlite3.OperationalError, PermissionError) as ex:
+        # 종료 코드 3: 설치 프로그램 메시지의 "코드 3"으로 DB 접근 문제를 구분합니다
+        print(f"관리 서버 DB를 열 수 없습니다: {data / 'server.db'} ({ex})\n"
+              "관리자 권한으로 실행했는지 확인하세요. 관리자 권한인데도 실패하면 폴더 안 파일의 권한이 "
+              "망가진 것일 수 있습니다. 관리자 명령 프롬프트에서 다음을 실행한 뒤 다시 시도하세요:\n"
+              f'  icacls "{data}\\*" /setowner *S-1-5-32-544 /T /C\n'
+              f'  icacls "{data}\\*" /reset /T /C', file=sys.stderr)
+        raise SystemExit(3)
     return db
 
 

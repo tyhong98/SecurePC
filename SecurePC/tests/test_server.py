@@ -57,6 +57,16 @@ class Browser:
             return e.code, e.read().decode("utf-8"), path
 
 
+class OpenDbErrorTest(unittest.TestCase):
+    def test_unopenable_db_exits_with_code_3(self):
+        # server.db를 열 수 없으면(여기서는 같은 이름의 폴더로 흉내) 트레이스백 대신 종료 코드 3과 안내 메시지
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "server.db").mkdir()
+            with self.assertRaises(SystemExit) as cm:
+                server.open_db(Path(d))
+            self.assertEqual(cm.exception.code, 3)
+
+
 class ServerTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

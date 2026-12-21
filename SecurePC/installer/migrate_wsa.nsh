@@ -42,19 +42,38 @@ Var WsaDir   ; 이전 설치 폴더 ("" = 이전 설치 없음)
   Sleep 1000
 !macroend
 
+; 단말 키(config)와 관리 서버 DB(server) 폴더를 SYSTEM과 관리자 전용으로 잠급니다.
+; 폴더에만 권한을 주고, 안의 파일은 폴더 권한을 상속하도록 되돌립니다.
+; (0.5.0은 파일에도 /T로 권한을 다시 걸다가 파일 권한을 비워 관리자도 DB를 못 여는 문제가 있었습니다.
+;  이 단계가 매 설치마다 실행되어 그런 PC도 고칩니다.)
+!macro LockDataDir DIR
+  CreateDirectory "${DIR}"
+  nsExec::Exec 'icacls "${DIR}" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F /C /Q'
+  Pop $0
+  ${If} $0 != 0
+    DetailPrint "경고: ${DIR} 권한 설정 실패 (코드 $0)"
+  ${EndIf}
+  nsExec::Exec 'icacls "${DIR}\*" /setowner *S-1-5-32-544 /T /C /Q'
+  Pop $0
+  nsExec::Exec 'icacls "${DIR}\*" /reset /T /C /Q'
+  Pop $0
+!macroend
+
+!macro RepairDataAcl
+  !insertmacro LockDataDir "$APPDATA\${APP}\config"
+  !insertmacro LockDataDir "$APPDATA\${APP}\server"
+!macroend
+
 ; 이전 데이터(보고서, 점수 이력, 단말 등록 정보, 관리 서버 DB)를 새 데이터 폴더로 복사합니다.
 ; 새 폴더가 이미 있으면(재설치) 덮어쓰지 않습니다. 원본 폴더는 지우지 않고 남겨 둡니다.
+; 단말 키와 DB가 잠깐이라도 일반 사용자에게 보이지 않도록, 폴더를 먼저 잠근 뒤 복사합니다.
 !macro CopyWinSecAgentData
   ${If} ${FileExists} "$APPDATA\WinSecAgent\*.*"
   ${AndIfNot} ${FileExists} "$APPDATA\${APP}\*.*"
     DetailPrint "이전 버전의 보고서와 설정을 $APPDATA\${APP}(으)로 옮기는 중..."
     CreateDirectory "$APPDATA\${APP}"
+    !insertmacro RepairDataAcl
     CopyFiles /SILENT "$APPDATA\WinSecAgent\*.*" "$APPDATA\${APP}"
-    ; 복사한 파일은 새 폴더의 권한을 물려받으므로, 단말 키와 서버 DB 폴더를 SYSTEM과 관리자 전용으로 다시 잠급니다
-    nsExec::Exec 'icacls "$APPDATA\${APP}\config" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F /T /Q'
-    Pop $0
-    nsExec::Exec 'icacls "$APPDATA\${APP}\server" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F /T /Q'
-    Pop $0
   ${EndIf}
 !macroend
 
