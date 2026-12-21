@@ -50,7 +50,7 @@ from checks import (ACCEPTED, CHECKS, ERROR, FAIL, NA, PASS, SEVERITY_LABEL, STA
                     apply_exceptions, effective_status, summarize)
 from report import CSS as REPORT_CSS, render as render_report  # noqa: E402
 
-VERSION = "0.6.1"
+VERSION = "0.6.2"
 APP_NAME = "SecurePC"
 DEFAULT_PORT = 8470
 SESSION_HOURS = 8

@@ -58,7 +58,8 @@ IDI_SHIELD, IDI_WARNING = 32518, 32515
 ERROR_ALREADY_EXISTS = 183
 SW_SHOWNORMAL = 1
 
-CMD_DASHBOARD, CMD_REPORT, CMD_SCAN, CMD_FOLDER, CMD_EXCEPTION = 1, 2, 3, 4, 5
+CMD_DASHBOARD, CMD_REPORT, CMD_SCAN, CMD_FOLDER, CMD_EXCEPTION, CMD_SYNC = 1, 2, 3, 4, 5, 6
+SYNC_TIMEOUT = 180   # '지금 정책 가져오기' 후 결과를 기다리는 시간(초)
 IMAGE_ICON, LR_LOADFROMFILE, SM_CXSMICON, SM_CYSMICON = 1, 0x10, 49, 50
 ICON_DIR = INSTALL_DIR / "icons"
 
@@ -105,6 +106,7 @@ _sig(user32.GetCursorPos, W.BOOL, ctypes.POINTER(W.POINT))
 _sig(user32.SetForegroundWindow, W.BOOL, W.HWND)
 _sig(user32.PostMessageW, W.BOOL, W.HWND, W.UINT, W.WPARAM, W.LPARAM)
 _sig(user32.SetTimer, ctypes.c_size_t, W.HWND, ctypes.c_size_t, W.UINT, ctypes.c_void_p)
+_sig(user32.KillTimer, W.BOOL, W.HWND, ctypes.c_size_t)
 _sig(user32.GetMessageW, W.BOOL, ctypes.POINTER(W.MSG), W.HWND, W.UINT, W.UINT)
 _sig(user32.TranslateMessage, W.BOOL, ctypes.POINTER(W.MSG))
 _sig(user32.DispatchMessageW, LRESULT, ctypes.POINTER(W.MSG))
@@ -150,6 +152,7 @@ class Tray:
         self.nid = NOTIFYICONDATAW(cbSize=ctypes.sizeof(NOTIFYICONDATAW), hWnd=self.hwnd, uID=1,
                                    uCallbackMessage=WM_TRAY)
         self.exc_mtime, self.exc_status, self.req_status = None, None, None
+        self.sync_requested = None
         self._load(first=True)
         self._load_exceptions(first=True)
         self._add_icon()
@@ -219,6 +222,53 @@ class Tray:
                     self.balloon("예외 요청을 보내지 못했습니다", f"{r.get('check_id', '')}: {r.get('message', '')}",
                                  warn=True)
         self.exc_status, self.req_status = new, req
+
+    # ------------------------------------------------------------ 지금 정책 가져오기
+    def _last_sync(self):
+        try:
+            d = json.loads((self._data_dir() / "last_sync.json").read_text(encoding="utf-8"))
+            return d.get("time") if isinstance(d, dict) else None
+        except (OSError, ValueError):
+            return None
+
+    def _sync_now(self):
+        """SYSTEM 동기화 작업(\\SecurePC\\ServerSync)을 바로 실행합니다."""
+        import subprocess
+        import time
+        if not (self._data_dir() / "exceptions.json").exists():
+            self.balloon(APP_NAME, "관리 서버에 연결된 PC에서만 사용할 수 있습니다.", warn=True)
+            return
+        try:
+            r = subprocess.run(["schtasks", "/Run", "/TN", "\\SecurePC\\ServerSync"], capture_output=True,
+                               timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            ok = r.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            ok = False
+        if not ok:
+            self.balloon(APP_NAME, "지금 바로 가져오지 못했습니다. 5분 안에 자동으로 가져옵니다.", warn=True)
+            return
+        self.sync_requested = (time.time(), self._last_sync())
+        self.balloon(APP_NAME, "관리 서버에서 최신 정책을 가져오는 중입니다...")
+        user32.SetTimer(self.hwnd, 2, 5000, None)    # 결과를 빨리 알리려고 5초마다 확인
+
+    def _check_sync(self):
+        import time
+        if not self.sync_requested:
+            return
+        started, before = self.sync_requested
+        now_sync = self._last_sync()
+        if now_sync and now_sync != before:
+            self.sync_requested = None
+            user32.KillTimer(self.hwnd, 2)
+            self._load_exceptions()
+            exc = self._exceptions()
+            n_acc = sum(1 for x in exc if x.get("status") == "approved")
+            n_wait = sum(1 for x in exc if x.get("status") == "pending")
+            self.balloon("최신 정책을 가져왔습니다", f"{now_sync[11:16]} 기준 · 위험 수용 {n_acc}건 · 승인 대기 {n_wait}건")
+        elif time.time() - started > SYNC_TIMEOUT:
+            self.sync_requested = None
+            user32.KillTimer(self.hwnd, 2)
+            self.balloon(APP_NAME, "관리 서버가 응답하지 않습니다. 잠시 뒤 다시 시도하세요.", warn=True)
 
     def _request_exception(self):
         import exreq
@@ -345,6 +395,11 @@ class Tray:
         if n_acc or n_wait:
             user32.AppendMenuW(m, MF_STRING | MF_GRAYED, 0, f"위험 수용 {n_acc}건 · 승인 대기 {n_wait}건")
         user32.AppendMenuW(m, MF_STRING, CMD_EXCEPTION, "위험 수용(예외) 요청...")
+        user32.AppendMenuW(m, MF_STRING | (MF_GRAYED if self.sync_requested else 0), CMD_SYNC,
+                           "지금 정책 가져오기" + (" (가져오는 중...)" if self.sync_requested else ""))
+        last = self._last_sync()
+        if last:
+            user32.AppendMenuW(m, MF_STRING | MF_GRAYED, 0, f"마지막 정책 수신 {last[5:16]}")
         user32.AppendMenuW(m, MF_STRING | MF_GRAYED, 0, f"{APP_NAME} {VERSION}")
         user32.SetMenuDefaultItem(m, CMD_DASHBOARD, 0)
         pt = W.POINT()
@@ -381,6 +436,8 @@ class Tray:
             self._open(self.reports, "보고서 폴더가 아직 없습니다.")
         elif cmd == CMD_EXCEPTION:
             self._request_exception()
+        elif cmd == CMD_SYNC:
+            self._sync_now()
 
     # ------------------------------------------------------------ 메시지
     def _proc(self, hwnd, msg, wparam, lparam):
@@ -402,6 +459,7 @@ class Tray:
                 if self._load():
                     self._update_icon()
                 self._load_exceptions()
+                self._check_sync()
                 return 0
             if msg == self.msg_taskbar:      # 탐색기가 다시 시작되면 아이콘을 다시 등록
                 self._add_icon()

@@ -190,5 +190,16 @@ class PeriodAndHistoryTest(unittest.TestCase):
         self.assertEqual(server.short_ts("2026-12-21 14:05:33"), "26-12-21 14:05")
 
 
+class SyncNowTest(unittest.TestCase):
+    def test_mark_synced(self):
+        with tempfile.TemporaryDirectory() as d:
+            agent.allow_user_sync()                      # Windows가 아니면 아무것도 하지 않음
+            agent.mark_synced(Path(d))
+            data = json.loads((Path(d) / "last_sync.json").read_text(encoding="utf-8"))
+            self.assertRegex(data["time"], r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$")
+            self.assertEqual(data["version"], agent.VERSION)
+            self.assertEqual([p.name for p in Path(d).iterdir()], ["last_sync.json"])   # 임시 파일 남지 않음
+
+
 if __name__ == "__main__":
     unittest.main()

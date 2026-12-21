@@ -33,7 +33,7 @@ from collector import Collector, CollectorError
 from report import render, render_dashboard
 import client
 
-VERSION = "0.6.1"
+VERSION = "0.6.2"
 APP_NAME = "SecurePC"
 TASK_PATH = "\\SecurePC\\"
 TASK_NAME = "DailyScan"
@@ -511,7 +511,35 @@ def install_poll_task() -> int:
     except CollectorError as e:
         log.error(f"서버 동기화 작업 등록 실패: {e}")
         return 1
+    allow_user_sync()
     return 0
+
+
+def allow_user_sync():
+    """로그인한 사용자가 트레이의 '지금 정책 가져오기'로 동기화 작업을 바로 실행할 수 있게 합니다.
+    작업 보안 설명자에 Authenticated Users 읽기·실행(GRGX)만 추가합니다 (작업 내용 변경은 불가)."""
+    if os.name != "nt":
+        return
+    script = (
+        "$s=New-Object -ComObject Schedule.Service;$s.Connect();"
+        f"$t=$s.GetFolder({_ps_quote(TASK_PATH.rstrip(chr(92)) or chr(92))}).GetTask({_ps_quote(POLL_TASK)});"
+        "$sd=$t.GetSecurityDescriptor(4);"           # DACL_SECURITY_INFORMATION
+        "if($sd -notmatch 'GRGX;;;AU'){$t.SetSecurityDescriptor($sd+'(A;;GRGX;;;AU)',0)}"
+    )
+    try:
+        _run_ps(script)
+    except CollectorError as e:
+        log.warning(f"사용자 동기화 권한 설정 실패 (5분 주기 동기화는 계속 동작): {e}")
+
+
+def mark_synced(dd: Path):
+    """마지막 서버 동기화 시각 (트레이가 '지금 정책 가져오기' 결과를 알리는 데 씁니다)."""
+    import exreq
+    try:
+        exreq._write_json_atomic(dd / "last_sync.json", {"time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                                          "version": VERSION})
+    except OSError:
+        pass
 
 
 def remove_poll_task():
@@ -678,6 +706,7 @@ def cmd_post_update(args) -> int:
         exreq.ensure_requests_dir(data_dir(), log)   # 0.6.1: 트레이 예외 요청 폴더
     except OSError as e:
         log.warning(f"요청 폴더 준비 실패: {e}")
+    allow_user_sync()                                # 0.6.2: 트레이 '지금 정책 가져오기'
     if os.name == "nt":
         # 이 PC에 관리 서버가 있으면 새 코드로 다시 시작합니다
         _run_ps("if (Get-ScheduledTask -TaskPath '\\SecurePC\\' -TaskName 'Server' -ErrorAction SilentlyContinue) {"
@@ -740,6 +769,7 @@ def cmd_poll(args) -> int:
         _process_exception_requests(cfg)
         done = client.poll(data_dir(), cfg, _scan_subprocess, install_daily, on_response=_on_poll_response)
         _update_status_report(cfg)   # 서버와 통신에 성공했으므로 새 버전을 확정합니다
+        mark_synced(data_dir())
         offer = _POLL_STATE.pop("update", None)
         if offer:
             status, msg = apply_update(cfg, offer)
