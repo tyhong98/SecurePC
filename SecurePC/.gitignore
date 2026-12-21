@@ -8,3 +8,7 @@ reports/
 agent.log
 server_data/
 config/
+
+# 자동 업데이트 서명 개인키 (절대 커밋 금지)
+*signing_key*.pem
+*.key

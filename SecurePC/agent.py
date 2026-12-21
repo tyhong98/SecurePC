@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import os
@@ -32,7 +33,7 @@ from collector import Collector, CollectorError
 from report import render, render_dashboard
 import client
 
-VERSION = "0.5.1"
+VERSION = "0.6.0"
 APP_NAME = "SecurePC"
 TASK_PATH = "\\SecurePC\\"
 TASK_NAME = "DailyScan"
@@ -41,6 +42,10 @@ LOCAL_SERVER = "http://127.0.0.1:8470"
 KEEP_REPORTS = 30
 KEEP_HISTORY = 400
 APP_DIR = Path(__file__).resolve().parent
+# 자동 업데이트 설치본(0.6.0+)은 <설치>\app\<버전>\에서 실행되고, 고정 진입점(shim)은 <설치>\agent\입니다
+VERSIONED = APP_DIR.parent.name == "app"
+INSTALL_DIR = APP_DIR.parent.parent if VERSIONED else APP_DIR.parent
+ENTRY_DIR = INSTALL_DIR / "agent" if VERSIONED else APP_DIR
 log = logging.getLogger(APP_NAME)
 
 
@@ -365,11 +370,11 @@ def install_daily(at: str) -> int:
         log.error("시간은 HH:MM 형식으로 입력하세요 (예: 09:00).")
         return 2
     python = Path(sys.executable)
-    agent = APP_DIR / "agent.py"
+    agent = ENTRY_DIR / "agent.py"
     arguments = f'-E -s "{agent}" scan --quiet'
     script = (
         f"$a=New-ScheduledTaskAction -Execute {_ps_quote(python)} -Argument {_ps_quote(arguments)} "
-        f"-WorkingDirectory {_ps_quote(APP_DIR)};"
+        f"-WorkingDirectory {_ps_quote(ENTRY_DIR)};"
         f"$t=New-ScheduledTaskTrigger -Daily -At {_ps_quote(at)};"
         "$s=New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries "
         "-DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 1) -MultipleInstances IgnoreNew;"
@@ -482,10 +487,10 @@ def install_poll_task() -> int:
     python = Path(sys.executable)
     pyw = python.with_name("pythonw.exe")
     exe = pyw if pyw.exists() else python
-    arguments = f'-E -s "{APP_DIR / "agent.py"}" poll --quiet'
+    arguments = f'-E -s "{ENTRY_DIR / "agent.py"}" poll --quiet'
     script = (
         f"$a=New-ScheduledTaskAction -Execute {_ps_quote(exe)} -Argument {_ps_quote(arguments)} "
-        f"-WorkingDirectory {_ps_quote(APP_DIR)};"
+        f"-WorkingDirectory {_ps_quote(ENTRY_DIR)};"
         "$t1=New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) "
         "-RepetitionInterval (New-TimeSpan -Minutes 5);"
         "$t2=New-ScheduledTaskTrigger -AtStartup; $t2.Delay='PT2M';"
@@ -572,7 +577,7 @@ def cmd_unregister(args) -> int:
 
 def _scan_subprocess() -> bool:
     try:
-        r = subprocess.run([sys.executable, "-E", "-s", str(APP_DIR / "agent.py"), "scan", "--quiet"],
+        r = subprocess.run([sys.executable, "-E", "-s", str(ENTRY_DIR / "agent.py"), "scan", "--quiet"],
                            timeout=3600, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         return r.returncode == 0
     except (OSError, subprocess.SubprocessError):
@@ -585,6 +590,101 @@ def _on_poll_response(res: dict):
         sync_exceptions(data_dir(), res)
     except (OSError, ValueError, TypeError) as e:
         log.warning(f"위험 수용 상태 저장 실패: {e}")
+    if isinstance(res, dict) and isinstance(res.get("update"), dict):
+        _POLL_STATE["update"] = res["update"]
+
+
+_POLL_STATE: dict = {}
+
+
+# ===================================================================== 자동 업데이트
+def apply_update(cfg: dict, offer: dict) -> tuple[str, str]:
+    """서버가 제안한 업데이트를 받아 검증하고 설치합니다. (상태, 메시지)를 돌려줍니다."""
+    import updater
+    if not VERSIONED:
+        return "skipped", "자동 업데이트를 지원하지 않는 설치 구조입니다 (설치 파일로 설치하세요)"
+    version = str(offer.get("version") or "")
+    try:
+        if updater.vtuple(version) <= updater.vtuple(VERSION):
+            return "skipped", f"이미 {VERSION}입니다"
+        size = int(offer.get("size") or 0)
+        if not 0 < size <= updater.MAX_PACKAGE:
+            raise updater.UpdateError("업데이트 크기가 올바르지 않습니다")
+        data = client.download(cfg, f"/api/v1/update/{version}", updater.MAX_PACKAGE)
+        if hashlib.sha256(data).hexdigest() != str(offer.get("sha256") or "").lower():
+            raise updater.UpdateError("내려받은 파일의 해시가 서버 정보와 다릅니다")
+        manifest, files = updater.verify_package(data, updater.load_pubkeys(), VERSION)
+        if manifest["version"] != version:
+            raise updater.UpdateError("패키지 버전이 서버 정보와 다릅니다")
+        updater.install(INSTALL_DIR, manifest, files, sys.executable)
+    except (updater.UpdateError, client.ServerError, OSError, ValueError) as e:
+        log.error(f"자동 업데이트 실패 ({VERSION} → {version}): {e}")
+        return "failed", str(e)[:300]
+    log.info(f"자동 업데이트 완료: {VERSION} → {version}")
+    _run_post_update()
+    return "installed", f"{VERSION} → {version}"
+
+
+def _run_post_update():
+    """새 버전의 post-update를 실행합니다 (예약 작업 갱신, 관리 서버·트레이 재시작 등)."""
+    try:
+        subprocess.run([sys.executable, "-E", "-s", str(ENTRY_DIR / "agent.py"), "post-update"], timeout=300,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError) as e:
+        log.warning(f"업데이트 후 작업 실패: {e}")
+
+
+def cmd_post_update(args) -> int:
+    """업데이트 직후 새 코드로 한 번 실행됩니다. 버전별 마이그레이션은 여기에 추가합니다."""
+    if os.name == "nt":
+        # 이 PC에 관리 서버가 있으면 새 코드로 다시 시작합니다
+        _run_ps("if (Get-ScheduledTask -TaskPath '\\SecurePC\\' -TaskName 'Server' -ErrorAction SilentlyContinue) {"
+                "Stop-ScheduledTask -TaskPath '\\SecurePC\\' -TaskName 'Server';"
+                "Start-Sleep -Seconds 2; Start-ScheduledTask -TaskPath '\\SecurePC\\' -TaskName 'Server'}")
+    log.info(f"업데이트 후 작업 완료 ({VERSION})")
+    return 0
+
+
+def cmd_selftest(args) -> int:
+    """업데이트 전환 전 검사: 모든 모듈을 불러오고 점수 계산을 해 봅니다."""
+    import importlib
+    for mod in ("checks", "collector", "report", "client", "updater", "server"):
+        importlib.import_module(mod)
+    from checks import Result
+    r = [Result("T-1", "t", "t", "high", FAIL, "d", "f")]
+    summarize(r)
+    render(r, summarize(r), {}, [], {"generated_at": "selftest", "elapsed": 0})
+    if args.expect and args.expect != VERSION:
+        print(f"버전 불일치: 기대 {args.expect}, 실제 {VERSION}")
+        return 1
+    print(f"selftest ok {VERSION}")
+    return 0
+
+
+def _update_status_report(cfg: dict):
+    """업데이트·롤백 결과를 서버에 알리고, 정상 동작이 확인되면 새 버전을 확정합니다."""
+    if not VERSIONED:
+        return
+    import updater
+    root = updater.app_root(INSTALL_DIR)
+    events = []
+    rb = root / "rolled_back"
+    if rb.exists():
+        try:
+            info = json.loads(rb.read_text(encoding="utf-8"))
+            events.append(("rolled_back", f"{info.get('from')} 실행 오류로 {info.get('to')}(으)로 되돌림"))
+            rb.unlink()
+        except (OSError, ValueError):
+            pass
+    pending = root / "pending_boot"
+    if pending.exists():
+        updater.confirm_boot(INSTALL_DIR)
+        events.append(("confirmed", f"{VERSION} 정상 동작 확인"))
+    for status, msg in events:
+        try:
+            client.request(cfg, "POST", "/api/v1/update-result", {"status": status, "version": VERSION, "message": msg})
+        except client.ServerError:
+            pass
 
 
 def cmd_poll(args) -> int:
@@ -594,7 +694,17 @@ def cmd_poll(args) -> int:
             print("관리 서버에 등록되어 있지 않습니다.")
         return 0
     try:
+        cfg = dict(cfg, agent_version=VERSION)
         done = client.poll(data_dir(), cfg, _scan_subprocess, install_daily, on_response=_on_poll_response)
+        _update_status_report(cfg)   # 서버와 통신에 성공했으므로 새 버전을 확정합니다
+        offer = _POLL_STATE.pop("update", None)
+        if offer:
+            status, msg = apply_update(cfg, offer)
+            try:
+                client.request(cfg, "POST", "/api/v1/update-result",
+                               {"status": status, "version": str(offer.get("version")), "message": msg})
+            except client.ServerError:
+                pass
     except client.ServerError as e:
         log.warning(f"서버 동기화 실패: {e}")
         return 1
@@ -631,6 +741,9 @@ def build_parser():
     p = sub.add_parser("poll", help="서버 동기화 (원격 명령 확인)")
     p.add_argument("--quiet", action="store_true")
     sub.add_parser("unregister", help="관리 서버 연결 해제 (관리자)")
+    p = sub.add_parser("selftest", help=argparse.SUPPRESS)
+    p.add_argument("--expect")
+    sub.add_parser("post-update", help=argparse.SUPPRESS)
     scan_opts(ap)  # 명령 없이 옵션만 주면 scan
     return ap
 
@@ -647,7 +760,8 @@ def main(argv=None) -> int:
     try:
         return {"scan": cmd_scan, "install": cmd_install, "uninstall": cmd_uninstall,
                 "status": cmd_status, "register": cmd_register, "poll": cmd_poll,
-                "unregister": cmd_unregister}[command](args)
+                "unregister": cmd_unregister, "selftest": cmd_selftest,
+                "post-update": cmd_post_update}[command](args)
     except Exception:
         log.exception("예기치 않은 오류")
         return 1

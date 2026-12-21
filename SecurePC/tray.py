@@ -16,7 +16,10 @@ from ctypes import wintypes as W
 from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent
-INSTALL_DIR = APP_DIR.parent
+# 0.6.0+: 코드는 <설치>\app\<버전>\에 있고, 고정 진입점(shim)은 <설치>\agent\입니다
+VERSIONED = APP_DIR.parent.name == "app"
+INSTALL_DIR = APP_DIR.parent.parent if VERSIONED else APP_DIR.parent
+CURRENT_FILE = INSTALL_DIR / "app" / "current"
 APP_NAME = "SecurePC"
 WINDOW_CLASS = "SecurePCTrayWnd"   # 설치/제거 프로그램이 이 이름으로 창을 찾아 종료합니다
 POLL_MS = 30_000
@@ -97,6 +100,7 @@ _sig(shell32.Shell_NotifyIconW, W.BOOL, W.DWORD, ctypes.POINTER(NOTIFYICONDATAW)
 _sig(shell32.ShellExecuteW, ctypes.c_void_p, W.HWND, W.LPCWSTR, W.LPCWSTR, W.LPCWSTR, W.LPCWSTR, ctypes.c_int)
 _sig(kernel32.GetModuleHandleW, W.HMODULE, W.LPCWSTR)
 _sig(kernel32.CreateMutexW, W.HANDLE, ctypes.c_void_p, W.BOOL, W.LPCWSTR)
+_sig(kernel32.CloseHandle, W.BOOL, W.HANDLE)
 
 
 def reports_dir() -> Path:
@@ -311,6 +315,10 @@ class Tray:
                     self._menu()
                 return 0
             if msg == WM_TIMER:
+                if self._version_changed():
+                    _restart_self()
+                    user32.DestroyWindow(hwnd)
+                    return 0
                 if self._load():
                     self._update_icon()
                 return 0
@@ -328,6 +336,16 @@ class Tray:
             _log_error()
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
+    def _version_changed(self) -> bool:
+        """자동 업데이트로 실행 버전이 바뀌었으면 True (새 코드로 다시 시작해야 함)."""
+        if not VERSIONED:
+            return False
+        try:
+            cur = CURRENT_FILE.read_text(encoding="utf-8").strip()
+        except OSError:
+            return False
+        return bool(cur) and cur != APP_DIR.name and (INSTALL_DIR / "app" / cur / "tray.py").exists()
+
     def run(self):
         msg = W.MSG()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
@@ -335,13 +353,40 @@ class Tray:
             user32.DispatchMessageW(ctypes.byref(msg))
 
 
+_MUTEX = None
+
+
+def _restart_self():
+    """뮤텍스를 놓고 고정 진입점으로 새 트레이를 띄웁니다."""
+    import subprocess
+    global _MUTEX
+    if _MUTEX:
+        kernel32.CloseHandle(_MUTEX)
+        _MUTEX = None
+    entry = INSTALL_DIR / "agent" / "tray.py"
+    try:
+        subprocess.Popen([sys.executable, "-E", "-s", str(entry)], cwd=str(entry.parent), close_fds=True,
+                         creationflags=0x00000008 | 0x00000200)   # DETACHED_PROCESS | NEW_PROCESS_GROUP
+    except OSError:
+        _log_error()
+
+
 def main() -> int:
+    global _MUTEX
     if os.name != "nt":
         print("Windows에서만 실행할 수 있습니다.")
         return 2
     # 사용자 세션마다 하나만 실행
-    kernel32.CreateMutexW(None, False, "Local\\SecurePCTray")
-    if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
+    # 업데이트 후 재시작할 때는 이전 트레이가 뮤텍스를 놓을 때까지 잠시 기다립니다
+    import time
+    for _ in range(10):
+        _MUTEX = kernel32.CreateMutexW(None, False, "Local\\SecurePCTray")
+        if ctypes.get_last_error() != ERROR_ALREADY_EXISTS:
+            break
+        kernel32.CloseHandle(_MUTEX)
+        _MUTEX = None
+        time.sleep(0.5)
+    else:
         return 0
     try:
         Tray().run()

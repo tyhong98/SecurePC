@@ -41,12 +41,16 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 APP_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(APP_DIR))
+# 자동 업데이트 설치본(0.6.0+): 코드는 <설치>\app\<버전>\, 고정 진입점은 <설치>\agent\
+VERSIONED = APP_DIR.parent.name == "app"
+INSTALL_DIR = APP_DIR.parent.parent if VERSIONED else APP_DIR.parent
+ENTRY_DIR = INSTALL_DIR / "agent" if VERSIONED else APP_DIR
 
 from checks import (ACCEPTED, CHECKS, ERROR, FAIL, NA, PASS, SEVERITY_LABEL, STATUS_LABEL, WARN, Result,  # noqa: E402
                     apply_exceptions, effective_status, summarize)
 from report import CSS as REPORT_CSS, render as render_report  # noqa: E402
 
-VERSION = "0.5.1"
+VERSION = "0.6.0"
 APP_NAME = "SecurePC"
 DEFAULT_PORT = 8470
 SESSION_HOURS = 8
@@ -141,7 +145,7 @@ CREATE TABLE IF NOT EXISTS exceptions(
 CREATE UNIQUE INDEX IF NOT EXISTS ux_exc_active ON exceptions(device_id, check_id) WHERE status IN ('pending','approved');
 CREATE INDEX IF NOT EXISTS ix_exc_status ON exceptions(status);
 """
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def migrate(c):
@@ -151,6 +155,11 @@ def migrate(c):
         cols = {r["name"] for r in c.execute("PRAGMA table_info(devices)")}
         if "accepted" not in cols:
             c.execute("ALTER TABLE devices ADD COLUMN accepted INTEGER DEFAULT 0")
+    if ver < 3:
+        cols = {r["name"] for r in c.execute("PRAGMA table_info(devices)")}
+        for col in ("update_version", "update_status", "update_msg", "update_time"):
+            if col not in cols:
+                c.execute(f"ALTER TABLE devices ADD COLUMN {col} TEXT DEFAULT ''")
     if ver < SCHEMA_VERSION:
         c.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
@@ -397,7 +406,12 @@ code.tok{background:#f1f5f9;border:1px solid var(--line);border-radius:6px;paddi
 """
 
 APP_JS = """
-document.addEventListener('submit',ev=>{const m=ev.target.dataset.confirm;if(m&&!confirm(m))ev.preventDefault();});
+document.addEventListener('submit',ev=>{const f=ev.target,m=f.dataset.confirm;if(m&&!confirm(m)){ev.preventDefault();return;}
+if(f.dataset.upload){ev.preventDefault();const file=f.querySelector('input[type=file]').files[0],o=f.querySelector('.upmsg');
+if(!file)return;o.textContent='올리는 중...';fetch(f.dataset.upload,{method:'POST',credentials:'same-origin',
+headers:{'Content-Type':'application/octet-stream','X-CSRF-Token':f.dataset.csrf},body:file})
+.then(r=>r.json()).then(j=>{o.textContent=j.message||'';if(j.ok)setTimeout(()=>location.reload(),800);})
+.catch(()=>{o.textContent='올리지 못했습니다';});}});
 """
 
 
@@ -567,7 +581,7 @@ class Handler(BaseHTTPRequestHandler):
                     if dev is None:
                         return
                     return fn(self, dev, *mt.groups())
-                if kind == "admin":
+                if kind in ("admin", "admin_raw"):
                     with self.server.db.tx() as c:
                         has_admin = c.execute("SELECT 1 FROM admins LIMIT 1").fetchone()
                     if not has_admin:
@@ -575,6 +589,13 @@ class Handler(BaseHTTPRequestHandler):
                     sess = self.session()
                     if not sess:
                         return self.redirect("/login") if method == "GET" else self.html("세션이 만료되었습니다", 403)
+                    if kind == "admin_raw":
+                        # 파일 업로드: 본문은 그대로 두고 CSRF는 헤더로 확인합니다
+                        if not (hmac.compare_digest(self.headers.get("X-CSRF-Token") or "", sess["csrf"])
+                                and self.check_origin()):
+                            return self.json({"ok": False, "message": "요청을 확인할 수 없습니다 (CSRF)"}, 403)
+                        self.sess = sess
+                        return fn(self, *mt.groups())
                     if method == "POST":
                         f = self.form()
                         if not (hmac.compare_digest(f.get("_csrf", ""), sess["csrf"]) and self.check_origin()):
@@ -693,13 +714,17 @@ def api_commands(h: Handler, dev):
     with h.server.db.tx() as c:
         if h.query.get("schedule"):
             c.execute("UPDATE devices SET schedule=? WHERE id=?", (h.query["schedule"][:5], dev["id"]))
+        v = h.query.get("v") or ""
+        if re.fullmatch(r"\d+\.\d+\.\d+", v) and v != dev["agent_version"]:
+            c.execute("UPDATE devices SET agent_version=? WHERE id=?", (v, dev["id"]))
+            dev = dict(dev, agent_version=v)
         rows = c.execute("SELECT id,type,args FROM commands WHERE device_id=? AND status='queued' ORDER BY id",
                          (dev["id"],)).fetchall()
         for r in rows:
             c.execute("UPDATE commands SET status='sent', updated=? WHERE id=?", (now(), r["id"]))
         expire_exceptions(c)
         exc = device_exception_state(c, dev["id"])
-        update = update_offer(c, dev)
+        update = update_offer(c, dev, h.server.db)
     resp = {"commands": [{"id": r["id"], "type": r["type"], "args": json.loads(r["args"] or "{}")} for r in rows],
             "poll_seconds": POLL_SECONDS,
             # 0.6.0+: 위험 수용 상태 (구버전 에이전트는 모르는 키를 무시합니다)
@@ -710,8 +735,177 @@ def api_commands(h: Handler, dev):
     return h.json(resp)
 
 
-def update_offer(c, dev):
-    return None
+# ================================================================ 자동 업데이트 배포
+UPDATE_RETRY_HOURS = 6
+
+
+def updates_dir(h_or_db) -> Path:
+    db = getattr(getattr(h_or_db, "server", None), "db", h_or_db)
+    return Path(db.path).parent / "updates"
+
+
+def update_packages(db) -> list[dict]:
+    """서버에 올라온 업데이트 패키지 목록 (서명 검증을 통과한 것만, 최신 버전 먼저)."""
+    import updater
+    out = []
+    d = updates_dir(db)
+    if not d.is_dir():
+        return out
+    for p in d.glob("SecurePC-Update-*.zip"):
+        try:
+            data = p.read_bytes()
+            manifest, _ = updater.verify_package(data, updater.load_pubkeys(), "0.0.0")
+        except (OSError, updater.UpdateError):
+            continue
+        out.append({"version": manifest["version"], "path": p, "size": len(data),
+                    "sha256": hashlib.sha256(data).hexdigest(), "notes": str(manifest.get("notes") or "")[:300],
+                    "built": str(manifest.get("built") or "")})
+    out.sort(key=lambda x: updater.vtuple(x["version"]), reverse=True)
+    return out
+
+
+_PKG_CACHE: dict = {}
+
+
+def package_for(db, version: str):
+    """배포 대상 버전의 패키지 정보 (파일이 바뀌지 않았으면 검증 결과를 재사용)."""
+    p = updates_dir(db) / f"SecurePC-Update-{version}.zip"
+    try:
+        st = p.stat()
+    except OSError:
+        return None
+    key = (str(p), st.st_mtime_ns, st.st_size)
+    if _PKG_CACHE.get("key") != key:
+        found = [x for x in update_packages(db) if x["version"] == version]
+        _PKG_CACHE.clear()
+        _PKG_CACHE.update(key=key, pkg=found[0] if found else None)
+    return _PKG_CACHE["pkg"]
+
+
+def update_offer(c, dev, db=None):
+    """이 단말에 제안할 업데이트. 배포 대상 버전·그룹에 해당하고 현재 버전이 낮을 때만."""
+    import updater
+    target = DB.setting(c, "update_target", "")
+    if not target or db is None:
+        return None
+    group = DB.setting(c, "update_group", "")
+    if group and dev.get("grp") != group:
+        return None
+    try:
+        if updater.vtuple(dev.get("agent_version") or "0.0.0") >= updater.vtuple(target):
+            return None
+    except ValueError:
+        return None
+    # 같은 버전이 실패했으면 잠시 쉬었다가 다시 시도합니다 (무한 반복 방지)
+    if dev.get("update_version") == target and dev.get("update_status") in ("failed", "rolled_back"):
+        try:
+            last = datetime.fromisoformat(dev.get("update_time") or "")
+            if (datetime.now() - last).total_seconds() < UPDATE_RETRY_HOURS * 3600:
+                return None
+        except ValueError:
+            pass
+    pkg = package_for(db, target)
+    if not pkg:
+        return None
+    return {"version": pkg["version"], "sha256": pkg["sha256"], "size": pkg["size"]}
+
+
+def api_update_download(h: Handler, dev, version):
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        return h.json({"error": "not_found"}, 404)
+    pkg = package_for(h.server.db, version)
+    if not pkg:
+        return h.json({"error": "not_found"}, 404)
+    h.send_body(200, "application/octet-stream", pkg["path"].read_bytes())
+
+
+def api_update_result(h: Handler, dev):
+    d = h.json_body()
+    status = str(d.get("status") or "")
+    if status not in ("installed", "failed", "skipped", "rolled_back", "confirmed"):
+        return h.json({"error": "bad_request", "message": "status"}, 400)
+    version = str(d.get("version") or "")[:20]
+    msg = clean_text(d.get("message"), 300)
+    with h.server.db.tx() as c:
+        c.execute("UPDATE devices SET update_version=?, update_status=?, update_msg=?, update_time=? WHERE id=?",
+                  (version, status, msg, now(), dev["id"]))
+        if status in ("installed", "confirmed") and re.fullmatch(r"\d+\.\d+\.\d+", version):
+            c.execute("UPDATE devices SET agent_version=? WHERE id=?", (version, dev["id"]))
+        if status in ("failed", "rolled_back"):
+            DB.audit(c, f"단말 {dev['id']}", "자동 업데이트 실패" if status == "failed" else "자동 업데이트 롤백",
+                     f"{version}: {msg}", h.ip)
+    return h.json({"ok": True})
+
+
+def settings_update_upload(h: Handler):
+    """관리자 페이지에서 업데이트 패키지(zip)를 올립니다. 서명이 맞지 않으면 거부합니다."""
+    import updater
+    data = h.body()
+    try:
+        manifest, _ = updater.verify_package(data, updater.load_pubkeys(), "0.0.0")
+    except updater.UpdateError as ex:
+        return h.json({"ok": False, "message": f"올바른 업데이트 패키지가 아닙니다: {ex}"}, 400)
+    d = updates_dir(h)
+    d.mkdir(parents=True, exist_ok=True)
+    dest = d / f"SecurePC-Update-{manifest['version']}.zip"
+    tmp = dest.with_suffix(".tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, dest)
+    with h.server.db.tx() as c:
+        DB.audit(c, h.sess["username"], "업데이트 패키지 등록", manifest["version"], h.ip)
+    return h.json({"ok": True, "message": f"{manifest['version']} 패키지를 등록했습니다."})
+
+
+def settings_update_target(h: Handler):
+    import updater
+    target = h.f.get("target", "").strip()
+    group = h.f.get("group", "").strip()[:40]
+    if target and not package_for(h.server.db, target):
+        return h.redirect("/settings?" + urlencode({"err": "해당 버전의 패키지가 없습니다."}) + "#updates")
+    with h.server.db.tx() as c:
+        DB.set_setting(c, "update_target", target)
+        DB.set_setting(c, "update_group", group if target else "")
+        DB.audit(c, h.sess["username"], "자동 업데이트 배포 설정",
+                 f"{target or '중지'}{' / 그룹 ' + group if target and group else ''}", h.ip)
+    msg = f"{target} 배포를 시작했습니다. 단말은 다음 서버 통신(최대 5분) 때 업데이트합니다." if target else "배포를 중지했습니다."
+    return h.redirect("/settings?" + urlencode({"ok": msg}) + "#updates")
+
+
+def updates_section(h: Handler) -> str:
+    with h.server.db.tx() as c:
+        target = DB.setting(c, "update_target", "")
+        group = DB.setting(c, "update_group", "")
+        groups = [r["grp"] for r in c.execute("SELECT DISTINCT grp FROM devices WHERE grp!='' ORDER BY grp")]
+        stats = c.execute("SELECT agent_version v, COUNT(*) n FROM devices WHERE status='approved' "
+                          "GROUP BY agent_version ORDER BY agent_version DESC").fetchall()
+        fails = c.execute("SELECT id, hostname, update_version, update_status, update_msg, update_time FROM devices "
+                          "WHERE update_status IN ('failed','rolled_back') ORDER BY update_time DESC LIMIT 20").fetchall()
+    pkgs = update_packages(h.server.db)
+    cs = h.csrf()
+    prow = "".join(f'<tr><td>{e(p["version"])}</td><td>{e(p["built"])}</td><td>{p["size"] // 1024} KB</td>'
+                   f'<td>{e(p["notes"])}</td><td><code>{e(p["sha256"][:16])}</code></td></tr>' for p in pkgs) \
+        or '<tr><td colspan="5" class="sub">등록된 패키지가 없습니다.</td></tr>'
+    vopts = '<option value="">배포 안 함</option>' + "".join(
+        f'<option value="{e(p["version"])}" {"selected" if p["version"] == target else ""}>{e(p["version"])}</option>'
+        for p in pkgs)
+    gopts = '<option value="">모든 단말</option>' + "".join(
+        f'<option value="{e(g)}" {"selected" if g == group else ""}>그룹: {e(g)}</option>' for g in groups)
+    vstat = " · ".join(f'{e(r["v"] or "알 수 없음")} {r["n"]}대' for r in stats) or "-"
+    frow = "".join(f'<tr><td><a href="/devices/{f["id"]}">{e(f["hostname"])}</a></td><td>{e(f["update_version"])}</td>'
+                   f'<td>{"롤백" if f["update_status"] == "rolled_back" else "실패"}</td><td>{e(f["update_msg"])}</td>'
+                   f'<td>{e(f["update_time"])}</td></tr>' for f in fails)
+    state = (f'<b>{e(target)}</b> 배포 중 ({e("그룹 " + group) if group else "모든 단말"})' if target else "배포 중지")
+    return f"""<section class="card" id="updates"><h2>자동 업데이트</h2>
+<p>현재 상태: {state} · 단말 버전: {vstat}</p>
+<p class="note">서명된 업데이트 패키지(SecurePC-Update-버전.zip)만 등록할 수 있습니다. 단말은 5분마다 서버와 통신할 때 새 버전을 받아 검증한 뒤 설치하고, 새 버전이 실행되지 않으면 이전 버전으로 되돌립니다.</p>
+<div class="scroll"><table class="list"><thead><tr><th>버전</th><th>빌드</th><th>크기</th><th>내용</th><th>SHA-256</th></tr></thead><tbody>{prow}</tbody></table></div>
+<form class="inline upload" data-upload="/settings/updates/upload" data-csrf="{e(h.sess["csrf"])}">
+<input type="file" accept=".zip" required> <button class="btn ghost">패키지 올리기</button> <span class="upmsg sub"></span></form>
+<form class="inline" method="post" action="/settings/updates/target" data-confirm="선택한 단말에 자동 업데이트를 배포할까요?">{cs}
+<select name="target">{vopts}</select> <select name="group">{gopts}</select> <button class="btn">적용</button></form>
+<p class="note">처음에는 시험용 그룹 하나에 먼저 배포해 확인한 뒤 모든 단말로 넓히세요.</p>
+{f'<h3>실패·롤백 단말</h3><div class="scroll"><table class="list"><thead><tr><th>단말</th><th>버전</th><th>결과</th><th>내용</th><th>시각</th></tr></thead><tbody>{frow}</tbody></table></div>' if frow else ""}
+</section>"""
 
 
 def api_exception_create(h: Handler, dev):
@@ -1343,6 +1537,7 @@ def settings_page(h: Handler):
 <p><label><input type="checkbox" name="auto_approve" value="1" {"checked" if auto else ""}> 올바른 토큰으로 등록한 단말을 자동 승인</label></p>
 <p><label>미접속 경고 기준 <input name="stale_days" type="number" min="1" max="90" value="{e(stale)}" style="width:80px"> 일</label></p>
 <button class="btn">저장</button></form></section>
+{updates_section(h)}
 <section class="card"><h2>비밀번호 변경</h2><form method="post" action="/settings/password">{cs}
 <input name="current" type="password" placeholder="현재 비밀번호" required autocomplete="current-password">
 <input name="new" type="password" placeholder="새 비밀번호 (10자 이상)" minlength="10" required autocomplete="new-password">
@@ -1399,7 +1594,8 @@ def static_js(h: Handler):
 
 
 def static_logo(h: Handler):
-    for p in (APP_DIR.parent / "icons" / "app_256.png", APP_DIR / "installer" / "icons" / "app_256.png"):
+    for p in (INSTALL_DIR / "icons" / "app_256.png", APP_DIR.parent / "icons" / "app_256.png",
+              APP_DIR / "installer" / "icons" / "app_256.png"):
         if p.exists():
             return h.send_body(200, "image/png", p.read_bytes())
     h.send_body(404, "text/plain", b"")
@@ -1411,6 +1607,8 @@ ROUTES = [
     ("GET", r"/api/v1/commands", api_commands, "agent"),
     ("POST", r"/api/v1/commands/(\d+)", api_command_result, "agent"),
     ("POST", r"/api/v1/exceptions", api_exception_create, "agent"),
+    ("GET", r"/api/v1/update/(\d+\.\d+\.\d+)", api_update_download, "agent"),
+    ("POST", r"/api/v1/update-result", api_update_result, "agent"),
     ("GET", r"/static/app\.css", static_css, "public"),
     ("GET", r"/static/app\.js", static_js, "public"),
     ("GET", r"/static/logo\.png", static_logo, "public"),
@@ -1436,6 +1634,8 @@ ROUTES = [
     ("POST", r"/settings/token", settings_token, "admin"),
     ("POST", r"/settings/policy", settings_policy, "admin"),
     ("POST", r"/settings/password", settings_password, "admin"),
+    ("POST", r"/settings/updates/upload", settings_update_upload, "admin_raw"),
+    ("POST", r"/settings/updates/target", settings_update_target, "admin"),
 ]
 
 
@@ -1498,13 +1698,13 @@ def _ps(script: str):
 
 def install_task(port: int, host: str, cert=None, key=None, allowed=None) -> int:
     py = sys.executable.replace("python.exe", "pythonw.exe") if sys.executable.lower().endswith("python.exe") else sys.executable
-    args = f'-E -s "{APP_DIR / "server.py"}" run --host {host} --port {port} --quiet'
+    args = f'-E -s "{ENTRY_DIR / "server.py"}" run --host {host} --port {port} --quiet'
     if cert:
         args += f' --cert "{Path(cert).resolve()}" --key "{Path(key).resolve()}"'
     for h in allowed or []:
         args += f" --allowed-host {h}"
     q = lambda s: "'" + str(s).replace("'", "''") + "'"  # noqa: E731
-    r = _ps(f"$a=New-ScheduledTaskAction -Execute {q(py)} -Argument {q(args)} -WorkingDirectory {q(APP_DIR)};"
+    r = _ps(f"$a=New-ScheduledTaskAction -Execute {q(py)} -Argument {q(args)} -WorkingDirectory {q(ENTRY_DIR)};"
             "$t=New-ScheduledTaskTrigger -AtStartup;"
             "$s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries "
             "-ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) "

@@ -146,6 +146,28 @@ def request(cfg: dict, method: str, path: str, body: dict | None = None, auth=Tr
         raise ServerError(f"서버에 연결할 수 없습니다 ({cfg['server']}): {reason}") from None
 
 
+def download(cfg: dict, path: str, max_size: int) -> bytes:
+    """단말 인증으로 파일을 내려받습니다 (자동 업데이트 패키지)."""
+    url = cfg["server"] + path
+    if urlparse(url).scheme == "http" and not _is_loopback(url) and not cfg.get("allow_http"):
+        raise ServerError("다른 PC의 서버에는 HTTPS로만 연결합니다")
+    headers = {"User-Agent": "SecurePC", "Authorization": f"Bearer {cfg['device_id']}.{cfg['device_key']}"}
+    handlers = []
+    if _is_loopback(url):
+        handlers.append(urllib.request.ProxyHandler({}))
+    if url.startswith("https"):
+        handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=cfg.get("ca") or None)))
+    try:
+        with urllib.request.build_opener(*handlers).open(urllib.request.Request(url, headers=headers),
+                                                         timeout=TIMEOUT * 4) as resp:
+            data = resp.read(max_size + 1)
+    except (urllib.error.URLError, OSError) as e:
+        raise ServerError(f"내려받기 실패: {getattr(e, 'reason', e)}") from None
+    if len(data) > max_size:
+        raise ServerError("내려받은 파일이 너무 큽니다")
+    return data
+
+
 # ================================================================== 기능
 def register(data_dir: Path, server: str, token: str, version: str, hostname: str,
              ca: str | None = None, allow_http=False) -> dict:
@@ -201,7 +223,12 @@ def poll(data_dir: Path, cfg: dict, run_scan, set_schedule, on_response=None) ->
         sync(data_dir, cfg)
     except ServerError as e:
         log.warning(f"보고서 전송 보류: {e}")
-    q = f"?schedule={cfg['schedule']}" if re.fullmatch(r"\d\d:\d\d", str(cfg.get("schedule") or "")) else ""
+    params = {}
+    if re.fullmatch(r"\d\d:\d\d", str(cfg.get("schedule") or "")):
+        params["schedule"] = cfg["schedule"]
+    if cfg.get("agent_version"):
+        params["v"] = cfg["agent_version"]   # 자동 업데이트 대상 판단용
+    q = ("?" + "&".join(f"{k}={v}" for k, v in params.items())) if params else ""
     res = request(cfg, "GET", "/api/v1/commands" + q)
     if on_response:
         on_response(res)

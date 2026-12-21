@@ -128,6 +128,7 @@ Section "에이전트 (필수)" SecCore
   ${If} ${FileExists} "$INSTDIR\agent\agent.py"
     RMDir /r "$INSTDIR\python"
     RMDir /r "$INSTDIR\agent"
+    RMDir /r "$INSTDIR\app"     ; 0.6.0+ 버전 폴더 (자동 업데이트로 받은 버전 포함)
     RMDir /r "$INSTDIR\icons"
   ${EndIf}
   SetOutPath "$INSTDIR"
@@ -252,6 +253,7 @@ Section "Uninstall"
   Pop $0
   RMDir /r "$INSTDIR\python"
   RMDir /r "$INSTDIR\agent"
+  RMDir /r "$INSTDIR\app"
   RMDir /r "$INSTDIR\icons"
   Delete "$INSTDIR\scan.cmd"
   Delete "$INSTDIR\status.cmd"
