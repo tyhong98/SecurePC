@@ -132,12 +132,15 @@ def request(cfg: dict, method: str, path: str, body: dict | None = None, auth=Tr
             return json.loads(resp.read().decode("utf-8") or "{}")
     except urllib.error.HTTPError as e:
         try:
-            err = json.loads(e.read().decode("utf-8")).get("error", "")
+            body = json.loads(e.read().decode("utf-8"))
+            err, detail = str(body.get("error", "")), str(body.get("message", ""))[:300]
         except (ValueError, OSError, AttributeError):
-            err = ""
+            err = detail = ""
         msg = {"unauthorized": "단말 인증 실패 (다시 등록하세요)", "blocked": "관리자가 이 단말을 차단했습니다",
                "pending": "관리자 승인 대기 중입니다", "invalid_token": "등록 토큰이 올바르지 않습니다"}.get(err)
-        raise ServerError(msg or f"서버 오류 HTTP {e.code} {err}".strip()) from None
+        exc = ServerError(msg or detail or f"서버 오류 HTTP {e.code} {err}".strip())
+        exc.status = e.code
+        raise exc from None
     except (urllib.error.URLError, OSError, ValueError) as e:
         reason = getattr(e, "reason", e)
         raise ServerError(f"서버에 연결할 수 없습니다 ({cfg['server']}): {reason}") from None
@@ -188,8 +191,11 @@ def sync(data_dir: Path, cfg: dict, limit=30) -> int:
     return n
 
 
-def poll(data_dir: Path, cfg: dict, run_scan, set_schedule) -> list[str]:
-    """서버 명령을 가져와 실행합니다. run_scan() -> bool, set_schedule(HH:MM) -> int(코드)."""
+def poll(data_dir: Path, cfg: dict, run_scan, set_schedule, on_response=None) -> list[str]:
+    """서버 명령을 가져와 실행합니다. run_scan() -> bool, set_schedule(HH:MM) -> int(코드).
+
+    on_response(res): 명령 응답 전체를 받아 위험 수용 상태·업데이트 정보를 처리합니다 (선택).
+    """
     done = []
     try:
         sync(data_dir, cfg)
@@ -197,6 +203,8 @@ def poll(data_dir: Path, cfg: dict, run_scan, set_schedule) -> list[str]:
         log.warning(f"보고서 전송 보류: {e}")
     q = f"?schedule={cfg['schedule']}" if re.fullmatch(r"\d\d:\d\d", str(cfg.get("schedule") or "")) else ""
     res = request(cfg, "GET", "/api/v1/commands" + q)
+    if on_response:
+        on_response(res)
     for cmd in res.get("commands") or []:
         ctype, args, cid = cmd.get("type"), cmd.get("args") or {}, int(cmd.get("id"))
         result, ok, extra = "", False, {}

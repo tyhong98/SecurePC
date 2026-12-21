@@ -32,7 +32,7 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from html import escape
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -42,7 +42,8 @@ from urllib.parse import parse_qs, urlencode, urlparse
 APP_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(APP_DIR))
 
-from checks import CHECKS, ERROR, FAIL, NA, PASS, SEVERITY_LABEL, STATUS_LABEL, WARN, Result  # noqa: E402
+from checks import (ACCEPTED, CHECKS, ERROR, FAIL, NA, PASS, SEVERITY_LABEL, STATUS_LABEL, WARN, Result,  # noqa: E402
+                    apply_exceptions, effective_status, summarize)
 from report import CSS as REPORT_CSS, render as render_report  # noqa: E402
 
 VERSION = "0.5.1"
@@ -131,7 +132,27 @@ CREATE TABLE IF NOT EXISTS commands(
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, time TEXT, actor TEXT, action TEXT, detail TEXT, ip TEXT);
 CREATE INDEX IF NOT EXISTS ix_reports_dev ON reports(device_id, generated_at);
 CREATE INDEX IF NOT EXISTS ix_cmd_dev ON commands(device_id, status);
+CREATE TABLE IF NOT EXISTS exceptions(
+  id INTEGER PRIMARY KEY, device_id INTEGER REFERENCES devices(id) ON DELETE CASCADE,
+  check_id TEXT NOT NULL, req_status TEXT, req_detail TEXT, reason TEXT NOT NULL,
+  requester TEXT, requester_sid TEXT, request_uuid TEXT, source TEXT, status TEXT NOT NULL,
+  created TEXT, decided TEXT, decided_by TEXT, decision_note TEXT, expires TEXT, updated TEXT,
+  UNIQUE(device_id, request_uuid));
+CREATE UNIQUE INDEX IF NOT EXISTS ux_exc_active ON exceptions(device_id, check_id) WHERE status IN ('pending','approved');
+CREATE INDEX IF NOT EXISTS ix_exc_status ON exceptions(status);
 """
+SCHEMA_VERSION = 2
+
+
+def migrate(c):
+    """기존 DB에 새 열을 추가합니다 (PRAGMA user_version으로 관리)."""
+    ver = c.execute("PRAGMA user_version").fetchone()[0]
+    if ver < 2:
+        cols = {r["name"] for r in c.execute("PRAGMA table_info(devices)")}
+        if "accepted" not in cols:
+            c.execute("ALTER TABLE devices ADD COLUMN accepted INTEGER DEFAULT 0")
+    if ver < SCHEMA_VERSION:
+        c.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
 class DB:
@@ -141,6 +162,7 @@ class DB:
         with self.tx() as c:
             c.execute("PRAGMA journal_mode=WAL")
             c.executescript(SCHEMA)
+            migrate(c)
             if not self.setting(c, "enroll_token"):
                 self.set_setting(c, "enroll_token", secrets.token_urlsafe(24))
             if self.setting(c, "auto_approve") is None:
@@ -185,25 +207,32 @@ def store_report(c, device_id: int, payload: dict, ip: str) -> bool:
     gen = str(meta.get("generated_at") or now())[:19]
     if not isinstance(results, list) or "score" not in summary:
         raise ValueError("보고서 형식이 올바르지 않습니다")
+    dev = c.execute("SELECT last_report FROM devices WHERE id=?", (device_id,)).fetchone()
+    is_latest = not dev["last_report"] or gen >= dev["last_report"]
+    parsed = payload_results(payload)
+    if is_latest:
+        resolve_fixed(c, device_id, parsed)
     fail_ids = [r.get("id") for r in results if isinstance(r, dict) and r.get("status") == FAIL]
     counts = summary.get("counts") or {}
+    score, grade, accepted = summary.get("score"), summary.get("grade"), 0
+    if exception_rows(c, device_id):
+        # 위험 수용이 있으면 서버가 점수를 다시 계산합니다 (단말이 보낸 accepted 값은 믿지 않음)
+        _, s, fail_ids = score_results(c, device_id, parsed)
+        score, grade, counts, accepted = s["score"], s["grade"], s["counts"], s["counts"].get(ACCEPTED, 0)
     blob = gzip.compress(json.dumps(payload, ensure_ascii=False).encode())
     cur = c.execute(
         "INSERT OR IGNORE INTO reports(device_id,generated_at,received,score,grade,counts,fail_ids,payload) "
         "VALUES(?,?,?,?,?,?,?,?)",
-        (device_id, gen, now(), int(summary.get("score") or 0), str(summary.get("grade") or ""),
-         json.dumps(counts), json.dumps(fail_ids), blob))
+        (device_id, gen, now(), int(score or 0), str(grade or ""), json.dumps(counts), json.dumps(fail_ids), blob))
     if not cur.rowcount:
         return False
-    dev = c.execute("SELECT last_report FROM devices WHERE id=?", (device_id,)).fetchone()
-    if not dev["last_report"] or gen >= dev["last_report"]:
+    if is_latest:
         sysinfo = payload.get("system") or {}
         c.execute(
-            "UPDATE devices SET last_report=?, score=?, grade=?, fail=?, warn=?, fail_ids=?, os=?, user=?, ip=?, "
-            "agent_version=?, hostname=COALESCE(?, hostname) WHERE id=?",
-            (gen, int(summary.get("score") or 0), summary.get("grade"), int(counts.get(FAIL, 0)),
-             int(counts.get(WARN, 0)), json.dumps(fail_ids),
-             " ".join(str(x) for x in (sysinfo.get("os"), sysinfo.get("display_version")) if x) or None,
+            "UPDATE devices SET last_report=?, score=?, grade=?, fail=?, warn=?, fail_ids=?, accepted=?, os=?, user=?, "
+            "ip=?, agent_version=?, hostname=COALESCE(?, hostname) WHERE id=?",
+            (gen, int(score or 0), grade, int(counts.get(FAIL, 0)), int(counts.get(WARN, 0)), json.dumps(fail_ids),
+             accepted, " ".join(str(x) for x in (sysinfo.get("os"), sysinfo.get("display_version")) if x) or None,
              sysinfo.get("user"), sysinfo.get("ipv4") or ip, meta.get("version"),
              sysinfo.get("computer_name") or meta.get("hostname"), device_id))
     # 오래된 상세 보고서 본문은 지우고 요약만 남깁니다
@@ -228,6 +257,99 @@ def payload_results(payload: dict) -> list[Result]:
     return out
 
 
+# ================================================================ 위험 수용 (예외)
+EXC_KO = {"pending": "승인 대기", "approved": "승인됨", "rejected": "반려", "expired": "만료", "revoked": "취소",
+          "resolved": "해소", "cancelled": "철회"}
+EXC_DEFAULT_DAYS, EXC_MAX_DAYS = 90, 365
+EXC_REASON_MIN, EXC_REASON_MAX = 10, 1000
+EXC_MAX_PENDING = 20            # 단말당 대기 중인 요청 상한
+EXC_RETRY_HOURS = 24            # 반려 후 같은 항목 재요청 제한
+
+
+def today_str() -> str:
+    return date.today().isoformat()
+
+
+def clean_text(v, limit) -> str:
+    """제어 문자(줄바꿈 제외)를 지우고 길이를 제한합니다."""
+    t = re.sub(r"[\x00-\x09\x0b-\x1f\x7f]", "", str(v or "").replace("\r\n", "\n")).strip()
+    return t[:limit]
+
+
+def exception_rows(c, device_id) -> list[dict]:
+    """점수 계산에 쓰는 승인된 예외 (apply_exceptions 형식)."""
+    return [{"id": r["id"], "check_id": r["check_id"], "status": "approved", "until": r["expires"],
+             "by": r["decided_by"], "note": r["decision_note"], "req_status": r["req_status"]}
+            for r in c.execute("SELECT * FROM exceptions WHERE device_id=? AND status='approved'", (device_id,))]
+
+
+def score_results(c, device_id, results: list[Result]):
+    apply_exceptions(results, exception_rows(c, device_id))
+    s = summarize(results)
+    return results, s, [r.id for r in results if effective_status(r) == FAIL]
+
+
+def latest_results(c, device_id) -> list[Result] | None:
+    row = c.execute("SELECT payload FROM reports WHERE device_id=? AND payload IS NOT NULL "
+                    "ORDER BY generated_at DESC LIMIT 1", (device_id,)).fetchone()
+    payload = load_payload(row)
+    return payload_results(payload) if payload else None
+
+
+def refresh_device_score(c, device_id):
+    """예외 승인·취소·만료 뒤 단말의 현재 점수를 최신 보고서로 다시 계산합니다 (과거 보고서 점수는 그대로)."""
+    results = latest_results(c, device_id)
+    if results is None:
+        return
+    _, s, fail_ids = score_results(c, device_id, results)
+    cnt = s["counts"]
+    c.execute("UPDATE devices SET score=?, grade=?, fail=?, warn=?, fail_ids=?, accepted=? WHERE id=?",
+              (s["score"], s["grade"], cnt.get(FAIL, 0), cnt.get(WARN, 0), json.dumps(fail_ids),
+               cnt.get(ACCEPTED, 0), device_id))
+
+
+def resolve_fixed(c, device_id, results: list[Result]):
+    """최신 결과에서 양호/해당 없음이 된 항목의 예외(대기·승인)를 '해소'로 닫습니다."""
+    status = {r.id: r.status for r in results}
+    for x in c.execute("SELECT id, check_id FROM exceptions WHERE device_id=? AND status IN ('pending','approved')",
+                       (device_id,)).fetchall():
+        if status.get(x["check_id"]) in (PASS, NA):
+            c.execute("UPDATE exceptions SET status='resolved', updated=? WHERE id=?", (now(), x["id"]))
+            DB.audit(c, "system", "위험 수용 해소 (조치됨)", f"단말 {device_id} {x['check_id']}")
+
+
+def expire_exceptions(c):
+    rows = c.execute("SELECT id, device_id, check_id FROM exceptions WHERE status='approved' "
+                     "AND expires IS NOT NULL AND expires < ?", (today_str(),)).fetchall()
+    for r in rows:
+        c.execute("UPDATE exceptions SET status='expired', updated=? WHERE id=?", (now(), r["id"]))
+        DB.audit(c, "system", "위험 수용 만료", f"단말 {r['device_id']} {r['check_id']}")
+    for dev in {r["device_id"] for r in rows}:
+        refresh_device_score(c, dev)
+
+
+def device_exception_state(c, device_id) -> list[dict]:
+    """단말에 내려보내는 예외 상태 (진행 중 + 최근 30일 안에 결정된 건)."""
+    since = (datetime.now() - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
+    rows = c.execute("SELECT * FROM exceptions WHERE device_id=? AND (status IN ('pending','approved') OR updated>=?) "
+                     "ORDER BY id", (device_id, since)).fetchall()
+    return [{"id": r["id"], "check_id": r["check_id"], "status": r["status"], "until": r["expires"],
+             "by": r["decided_by"], "note": r["decision_note"], "req_status": r["req_status"],
+             "request_uuid": r["request_uuid"], "reason": r["reason"], "updated": r["updated"]} for r in rows]
+
+
+def pending_exception_count(c) -> int:
+    return c.execute("SELECT COUNT(*) FROM exceptions e JOIN devices d ON d.id=e.device_id "
+                     "WHERE e.status='pending'").fetchone()[0]
+
+
+def csv_safe(v):
+    """CSV 수식 주입 방지: = + - @ 탭 CR로 시작하는 외부 문자열 앞에 '를 붙입니다."""
+    if isinstance(v, str) and v[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + v
+    return v
+
+
 # ======================================================================= HTML
 ADMIN_CSS = """
 .nav{background:#0f172a;color:#e2e8f0}
@@ -236,6 +358,13 @@ ADMIN_CSS = """
 .nav .brand img{width:28px;height:28px}
 .nav a{color:#cbd5e1;text-decoration:none;font-size:15px}.nav a.on,.nav a:hover{color:#fff}
 .nav .sp{flex:1}.nav form{margin:0}
+.nbadge{background:#e53e3e;color:#fff;border-radius:999px;padding:1px 7px;font-size:12px;font-weight:700}
+.reason{white-space:pre-wrap;word-break:break-word;max-width:420px}
+.tabs{display:flex;gap:8px;margin-bottom:12px}.tabs a{padding:5px 12px;border:1px solid var(--line);border-radius:8px;text-decoration:none}
+.tabs a.on{background:#0f172a;color:#fff;border-color:#0f172a}
+.exc-st{display:inline-block;border-radius:999px;padding:2px 9px;font-size:12px;font-weight:700;background:#e2e8f0;color:#334155}
+.exc-pending{background:#fefcbf;color:#744210}.exc-approved{background:#e6fffa;color:#234e52}.exc-rejected{background:#fed7d7;color:#822727}
+.exc-form{display:flex;flex-wrap:wrap;gap:6px;align-items:center}.exc-form input[type=number]{width:70px}
 .nav button{background:none;border:1px solid #334155;color:#cbd5e1;border-radius:8px;padding:5px 12px;cursor:pointer;font:inherit;font-size:14px}
 .wrap{max-width:1240px}
 .kpis{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px;margin-bottom:18px}
@@ -469,8 +598,12 @@ class Handler(BaseHTTPRequestHandler):
         nav = ""
         sess = getattr(self, "sess", None)
         if sess:
+            with self.server.db.tx() as c:
+                n_exc = pending_exception_count(c)
+            badge = f' <span class="nbadge">{n_exc}</span>' if n_exc else ""
             links = "".join(f'<a href="{href}" class="{"on" if active == key else ""}">{label}</a>'
                             for key, href, label in (("dash", "/", "대시보드"), ("dev", "/devices", "단말"),
+                                                     ("exc", "/exceptions", "위험 수용" + badge),
                                                      ("set", "/settings", "설정")))
             nav = (f'<nav class="nav"><div class="in"><a class="brand" href="/"><img src="/static/logo.png" alt="">'
                    f'SecurePC 관리</a>{links}<span class="sp"></span><span class="sub" style="color:#94a3b8">'
@@ -564,8 +697,67 @@ def api_commands(h: Handler, dev):
                          (dev["id"],)).fetchall()
         for r in rows:
             c.execute("UPDATE commands SET status='sent', updated=? WHERE id=?", (now(), r["id"]))
-    return h.json({"commands": [{"id": r["id"], "type": r["type"], "args": json.loads(r["args"] or "{}")}
-                                for r in rows], "poll_seconds": POLL_SECONDS})
+        expire_exceptions(c)
+        exc = device_exception_state(c, dev["id"])
+        update = update_offer(c, dev)
+    resp = {"commands": [{"id": r["id"], "type": r["type"], "args": json.loads(r["args"] or "{}")} for r in rows],
+            "poll_seconds": POLL_SECONDS,
+            # 0.6.0+: 위험 수용 상태 (구버전 에이전트는 모르는 키를 무시합니다)
+            "exceptions": exc,
+            "exceptions_rev": hashlib.sha256(json.dumps(exc, sort_keys=True).encode()).hexdigest()[:16]}
+    if update:
+        resp["update"] = update
+    return h.json(resp)
+
+
+def update_offer(c, dev):
+    return None
+
+
+def api_exception_create(h: Handler, dev):
+    """단말 사용자의 예외(위험 수용) 요청. 같은 request_uuid로 다시 보내면 기존 건을 돌려줍니다."""
+    d = h.json_body()
+    ruuid = str(d.get("request_uuid") or "")
+    check_id = str(d.get("check_id") or "")
+    reason = clean_text(d.get("reason"), EXC_REASON_MAX)
+    if not re.fullmatch(r"[0-9a-f]{32}", ruuid):
+        return h.json({"error": "bad_request", "message": "request_uuid 형식이 올바르지 않습니다"}, 400)
+    with h.server.db.tx() as c:
+        old = c.execute("SELECT id, status FROM exceptions WHERE device_id=? AND request_uuid=?",
+                        (dev["id"], ruuid)).fetchone()
+        if old:
+            return h.json({"id": old["id"], "status": old["status"]})
+        err = None
+        results = latest_results(c, dev["id"]) or []
+        cur = {r.id: r for r in results}
+        if check_id not in TITLES:
+            err = "알 수 없는 진단 항목입니다"
+        elif len(reason) < EXC_REASON_MIN:
+            err = f"사유를 {EXC_REASON_MIN}자 이상 입력하세요"
+        elif check_id not in cur or cur[check_id].status not in (FAIL, WARN):
+            err = "최근 진단에서 취약하거나 주의인 항목만 요청할 수 있습니다"
+        elif c.execute("SELECT 1 FROM exceptions WHERE device_id=? AND check_id=? AND status IN ('pending','approved')",
+                       (dev["id"], check_id)).fetchone():
+            err = "이미 진행 중인 요청이나 승인된 위험 수용이 있습니다"
+        elif c.execute("SELECT COUNT(*) FROM exceptions WHERE device_id=? AND status='pending'",
+                       (dev["id"],)).fetchone()[0] >= EXC_MAX_PENDING:
+            err = "대기 중인 요청이 너무 많습니다"
+        else:
+            since = (datetime.now() - timedelta(hours=EXC_RETRY_HOURS)).strftime("%Y-%m-%d %H:%M:%S")
+            if c.execute("SELECT 1 FROM exceptions WHERE device_id=? AND check_id=? AND status='rejected' AND decided>=?",
+                         (dev["id"], check_id, since)).fetchone():
+                err = f"반려된 항목은 {EXC_RETRY_HOURS}시간 뒤에 다시 요청할 수 있습니다"
+        if err:
+            return h.json({"error": "rejected", "message": err}, 422)
+        r = cur[check_id]
+        requester = clean_text(d.get("requester"), 100) or "(알 수 없음)"
+        x = c.execute("INSERT INTO exceptions(device_id,check_id,req_status,req_detail,reason,requester,requester_sid,"
+                      "request_uuid,source,status,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                      (dev["id"], check_id, r.status, (r.detail or "").splitlines()[0][:300] if r.detail else "",
+                       reason, requester, clean_text(d.get("requester_sid"), 100), ruuid, "agent", "pending",
+                       now(), now()))
+        DB.audit(c, f"agent:{dev['hostname']}/{requester}", "예외 요청", f"{check_id} {TITLES.get(check_id, '')}", h.ip)
+    return h.json({"id": x.lastrowid, "status": "pending"})
 
 
 def api_command_result(h: Handler, dev, cid):
@@ -685,16 +877,22 @@ def dashboard(h: Handler):
     vuln = sum(1 for d in scored if d["fail"])
     stale = [d for d in active if is_stale(d["last_seen"], stale_days)]
     pending = sum(1 for d in devs if d["status"] == "pending")
+    with h.server.db.tx() as c:
+        expire_exceptions(c)
+        n_exc = pending_exception_count(c)
 
     kpis = (f'<div class="kpi"><b>{len(active)}</b><span>관리 중인 단말</span></div>'
             f'<div class="kpi"><b class="{grade_cls(grade_of(avg))}">{avg if avg is not None else "-"}</b><span>평균 보안 점수</span></div>'
             f'<div class="kpi {"alert" if vuln else ""}"><b>{vuln}</b><span>취약 항목이 있는 단말</span></div>'
             f'<div class="kpi {"warn" if stale else ""}"><b>{len(stale)}</b><span>{stale_days}일 이상 미접속</span></div>'
-            f'<div class="kpi {"warn" if pending else ""}"><b>{pending}</b><span>승인 대기</span></div>')
+            f'<div class="kpi {"warn" if pending else ""}"><b>{pending}</b><span>승인 대기</span></div>'
+            f'<a class="kpi {"warn" if n_exc else ""}" href="/exceptions" style="text-decoration:none;color:inherit">'
+            f'<b>{n_exc}</b><span>예외 요청 대기</span></a>')
 
     grades = {g: 0 for g in "ABCDF"}
     for d in scored:
-        grades[d["grade"]] = grades.get(d["grade"], 0) + 1
+        if d["grade"] in grades:
+            grades[d["grade"]] += 1
     gcol = {"A": "var(--pass)", "B": "#4fae6f", "C": "var(--warn)", "D": "#e07b39", "F": "var(--fail)"}
     total = len(scored) or 1
     grade_html = "".join(
@@ -781,6 +979,7 @@ def devices_page(h: Handler):
                  f'<td>{e(d["grp"]) or "-"}</td><td>{e(d["os"])}</td><td>{e(d["ip"])}</td>'
                  f'<td class="score {grade_cls(d["grade"])}">{d["score"] if d["score"] is not None else "-"}'
                  f'{f" ({e(d["grade"])})" if d["grade"] else ""}</td><td>{d["fail"] or 0}</td><td>{d["warn"] or 0}</td>'
+                 f'<td>{d.get("accepted") or 0}</td>'
                  f'<td>{e(d["last_seen"])}{" <span class=stale>미접속</span>" if stale else ""}</td>'
                  f'<td>{e(d["agent_version"])}</td></tr>')
     body = f"""<header><div><h1>단말</h1><div class="sub">{len(devs)}대</div></div>
@@ -793,21 +992,24 @@ def devices_page(h: Handler):
 <select name="sort">{ordr}</select>{f'<input type="hidden" name="fail" value="{e(q["fail"])}">' if q.get("fail") else ""}
 <button class="btn ghost">검색</button></form></div>{fail_note}
 <div class="scroll"><table class="list"><thead><tr><th>PC</th><th>사용자</th><th>그룹</th><th>OS</th><th>IP</th><th>점수</th>
-<th>취약</th><th>주의</th><th>마지막 접속</th><th>버전</th></tr></thead><tbody>{rows or '<tr><td colspan=10>등록된 단말이 없습니다. 설정 화면의 등록 토큰으로 에이전트를 연결하세요.</td></tr>'}</tbody></table></div></section>"""
+<th>취약</th><th>주의</th><th>수용</th><th>마지막 접속</th><th>버전</th></tr></thead><tbody>{rows or '<tr><td colspan=11>등록된 단말이 없습니다. 설정 화면의 등록 토큰으로 에이전트를 연결하세요.</td></tr>'}</tbody></table></div></section>"""
     return h.html(h.page("단말", body, "dev"))
 
 
 def export_csv(h: Handler):
-    with h.server.db.tx() as c:
-        devs = device_query(c, h.query)
     buf = io.StringIO()
     w = csv.writer(buf)
-    w.writerow(["PC", "사용자", "그룹", "상태", "OS", "IP", "점수", "등급", "취약", "주의", "취약 항목",
+    with h.server.db.tx() as c:
+        devs = device_query(c, h.query)
+        accepted = {r["device_id"]: r["ids"] for r in c.execute(
+            "SELECT device_id, group_concat(check_id, ' ') ids FROM exceptions WHERE status='approved' GROUP BY device_id")}
+    w.writerow(["PC", "사용자", "그룹", "상태", "OS", "IP", "점수", "등급", "취약", "주의", "취약 항목", "위험 수용 항목",
                 "마지막 진단", "마지막 접속", "에이전트 버전"])
     for d in devs:
-        w.writerow([d["hostname"], d["user"], d["grp"], STATUS_KO.get(d["status"]), d["os"], d["ip"], d["score"],
-                    d["grade"], d["fail"], d["warn"], " ".join(json.loads(d["fail_ids"] or "[]")),
-                    d["last_report"], d["last_seen"], d["agent_version"]])
+        w.writerow([csv_safe(v) for v in (
+            d["hostname"], d["user"], d["grp"], STATUS_KO.get(d["status"]), d["os"], d["ip"], d["score"],
+            d["grade"], d["fail"], d["warn"], " ".join(json.loads(d["fail_ids"] or "[]")), accepted.get(d["id"], ""),
+            d["last_report"], d["last_seen"], d["agent_version"])])
     body = ("\ufeff" + buf.getvalue()).encode("utf-8")   # BOM: 엑셀에서 한글이 깨지지 않도록
     fname = f"securepc_devices_{datetime.now():%Y%m%d}.csv"
     h.send_body(200, "text/csv; charset=utf-8", body, {"Content-Disposition": f'attachment; filename="{fname}"'})
@@ -844,6 +1046,10 @@ def device_page(h: Handler, did):
         latest = c.execute("SELECT payload FROM reports WHERE device_id=? AND payload IS NOT NULL "
                            "ORDER BY generated_at DESC LIMIT 1", (d["id"],)).fetchone()
         cmds = c.execute("SELECT * FROM commands WHERE device_id=? ORDER BY id DESC LIMIT 15", (d["id"],)).fetchall()
+        expire_exceptions(c)
+        excs = c.execute("SELECT * FROM exceptions WHERE device_id=? ORDER BY (status IN ('pending','approved')) DESC, "
+                         "id DESC LIMIT 30", (d["id"],)).fetchall()
+        exc_list = exception_rows(c, d["id"])
         groups = [r["grp"] for r in c.execute("SELECT DISTINCT grp FROM devices WHERE grp!='' ORDER BY grp")]
         stale_days = int(DB.setting(c, "stale_days", "3"))
     payload = load_payload(latest)
@@ -874,13 +1080,26 @@ def device_page(h: Handler, did):
 
     trend = svg_trend([(r["generated_at"][:10], r["score"]) for r in reversed(reps[:90])], height=300, width=520)
     issues = ""
+    open_items = []      # 위험 수용을 새로 만들 수 있는 항목 (취약/주의, 진행 중인 예외 없음)
+    busy = {x["check_id"] for x in excs if x["status"] in ("pending", "approved")}
     if payload:
-        for r in sorted(payload_results(payload), key=lambda x: ({FAIL: 0, WARN: 1, ERROR: 2, PASS: 3, NA: 4}[x.status], x.id)):
-            if r.status in (FAIL, WARN, ERROR):
-                issues += (f'<tr><td><span class="badge b-{r.status}">{STATUS_LABEL[r.status]}</span></td><td>{e(r.id)}</td>'
+        results = apply_exceptions(payload_results(payload), exc_list)
+        for r in sorted(results, key=lambda x: ({FAIL: 0, WARN: 1, ERROR: 2, ACCEPTED: 3, PASS: 4, NA: 5}[effective_status(x)], x.id)):
+            st = effective_status(r)
+            if st in (FAIL, WARN, ERROR):
+                issues += (f'<tr><td><span class="badge b-{st}">{STATUS_LABEL[st]}</span></td><td>{e(r.id)}</td>'
                            f'<td><b>{e(r.title)}</b><div class="sub">{e((r.detail or "").splitlines()[0] if r.detail else "")}</div></td>'
                            f'<td>{SEVERITY_LABEL[r.severity]}</td></tr>')
+            if r.status in (FAIL, WARN) and r.id not in busy:
+                open_items.append(r)
     issues = issues or '<tr><td>조치가 필요한 항목이 없습니다.</td></tr>'
+    exc_rows = "".join(exception_row_html(h, x, show_device=False, back=f"/devices/{d['id']}") for x in excs)
+    opts = "".join(f'<option value="{e(r.id)}">{e(r.id)} {e(r.title)} ({STATUS_LABEL[r.status]})</option>' for r in open_items)
+    exc_form = (f'<form class="exc-form" method="post" action="/devices/{d["id"]}/exceptions">{h.csrf()}'
+                f'<select name="check_id" required>{opts}</select>'
+                f'<input name="reason" required minlength="{EXC_REASON_MIN}" maxlength="{EXC_REASON_MAX}" placeholder="수용 사유 ({EXC_REASON_MIN}자 이상)" style="flex:1;min-width:240px">'
+                f'<input name="days" type="number" min="1" max="{EXC_MAX_DAYS}" value="{EXC_DEFAULT_DAYS}" required>일'
+                f'<button class="btn ghost">위험 수용 등록</button></form>') if opts else ""
     rep_rows = ""
     for r in reps[:15]:
         cnt = json.loads(r["counts"] or "{}")
@@ -898,6 +1117,10 @@ def device_page(h: Handler, did):
 <div class="cols"><section class="card"><h2>단말 정보</h2><dl class="info" style="grid-template-columns:1fr">{info_html}</dl></section>
 <section class="card"><h2>점수 추이</h2>{trend}</section></div>
 <section class="card"><h2>조치가 필요한 항목 <span class="sub">(최근 진단 기준)</span></h2><table class="list"><tbody>{issues}</tbody></table></section>
+<section class="card"><h2>위험 수용 / 예외 요청</h2>
+<table class="list"><thead><tr><th>상태</th><th>항목</th><th>사유</th><th>요청</th><th>결정</th><th></th></tr></thead>
+<tbody>{exc_rows or '<tr><td colspan=6>없음</td></tr>'}</tbody></table>
+{exc_form}<p class="note">위험 수용된 항목은 점수 계산에서 빠지고, 만료되면 다시 반영됩니다. 조치되어 양호가 되면 자동으로 '해소'됩니다.</p></section>
 <div class="cols"><section class="card"><h2>진단 이력</h2><table class="list"><thead><tr><th>일시</th><th>점수</th><th>취약</th><th>주의</th><th>양호</th><th></th></tr></thead>
 <tbody>{rep_rows or '<tr><td colspan=6>아직 보고가 없습니다.</td></tr>'}</tbody></table>{f'<p class="note">최근 15건 표시 · 전체 {len(reps)}건 (점수 추이 그래프에 반영)</p>' if len(reps) > 15 else ''}</section>
 <section class="card"><h2>원격 명령</h2><table class="list"><thead><tr><th>요청</th><th>명령</th><th>상태</th><th>결과</th><th>요청자</th></tr></thead>
@@ -908,11 +1131,11 @@ def device_page(h: Handler, did):
 def device_report(h: Handler, did, rid):
     with h.server.db.tx() as c:
         row = c.execute("SELECT payload FROM reports WHERE id=? AND device_id=?", (int(rid), int(did))).fetchone()
+        exc_list = exception_rows(c, int(did))
     payload = load_payload(row)
     if not payload:
         return h.html(h.page("없음", "<h1>보고서 본문이 없습니다</h1>"), 404)
-    from checks import summarize
-    results = payload_results(payload)
+    results = apply_exceptions(payload_results(payload), exc_list)   # 현재 승인된 위험 수용 기준으로 표시
     html_doc = render_report(results, summarize(results), payload.get("system") or {}, payload.get("software") or [],
                              payload.get("meta") or {}, payload.get("services") or {})
     back = f'<div style="background:#0f172a;padding:10px 20px"><a href="/devices/{int(did)}" style="color:#fff">← 단말로 돌아가기</a></div>'
@@ -957,6 +1180,135 @@ def device_status(h: Handler, did):
         c.execute("UPDATE devices SET status=? WHERE id=?", (st, int(did)))
         DB.audit(c, h.sess["username"], "단말 " + STATUS_KO[st] if st == "blocked" else "단말 승인", f"단말 {did}", h.ip)
     return h.redirect(f"/devices/{int(did)}?" + urlencode({"ok": f"상태를 '{STATUS_KO[st]}'(으)로 바꿨습니다."}))
+
+
+def exception_row_html(h: Handler, x, show_device=True, back="/exceptions") -> str:
+    st = x["status"]
+    dev = f'<td><a href="/devices/{x["device_id"]}">{e(x["hostname"])}</a></td>' if show_device else ""
+    sev = SEVERITY.get(x["check_id"])
+    req = f'{e(x["requester"] or "-")}<div class="sub">{e(x["created"])} · {"관리자 등록" if x["source"] == "admin" else "단말 요청"}</div>'
+    dec = "-"
+    if x["decided_by"]:
+        dec = (f'{e(x["decided_by"])}<div class="sub">{e(x["decided"])}'
+               f'{" · 만료 " + e(x["expires"]) if x["expires"] else ""}</div>'
+               + (f'<div class="reason">{e(x["decision_note"])}</div>' if x["decision_note"] else ""))
+    cs = h.csrf()
+    act = ""
+    if st == "pending":
+        act = (f'<form class="exc-form" method="post" action="/exceptions/{x["id"]}/decide">{cs}'
+               f'<input type="hidden" name="back" value="{e(back)}">'
+               f'<input name="note" maxlength="500" placeholder="메모 (반려 시 필수)">'
+               f'<input name="days" type="number" min="1" max="{EXC_MAX_DAYS}" value="{EXC_DEFAULT_DAYS}">일'
+               f'<button class="btn" name="action" value="approve">승인</button>'
+               f'<button class="btn ghost" name="action" value="reject">반려</button></form>')
+    elif st == "approved":
+        act = (f'<form class="exc-form" method="post" action="/exceptions/{x["id"]}/decide" '
+               f'data-confirm="위험 수용을 취소할까요? 점수에 다시 반영됩니다.">{cs}'
+               f'<input type="hidden" name="back" value="{e(back)}"><button class="btn ghost" name="action" value="revoke">취소</button></form>')
+    title = f'<b>{e(x["check_id"])}</b> {e(TITLES.get(x["check_id"], ""))}'
+    title += f'<div class="sub">위험도 {SEVERITY_LABEL.get(sev, "-")} · 요청 당시 {STATUS_LABEL.get(x["req_status"], "-")}</div>'
+    return (f'<tr><td><span class="exc-st exc-{e(st)}">{EXC_KO.get(st, e(st))}</span></td>{dev}<td>{title}</td>'
+            f'<td><div class="reason">{e(x["reason"])}</div></td><td>{req}</td><td>{dec}</td><td>{act}</td></tr>')
+
+
+def exceptions_page(h: Handler):
+    tab = h.query.get("tab", "pending")
+    soon = (date.today() + timedelta(days=14)).isoformat()
+    where = {"pending": ("e.status='pending'", ()), "approved": ("e.status='approved'", ()),
+             "expiring": ("e.status='approved' AND e.expires<=?", (soon,)), "all": ("1=1", ())}
+    cond, args = where.get(tab, where["pending"])
+    with h.server.db.tx() as c:
+        expire_exceptions(c)
+        rows = c.execute(f"SELECT e.*, d.hostname FROM exceptions e JOIN devices d ON d.id=e.device_id WHERE {cond} "
+                         "ORDER BY e.id DESC LIMIT 300", args).fetchall()
+        counts = {k: c.execute(f"SELECT COUNT(*) FROM exceptions e WHERE {w}", a).fetchone()[0]
+                  for k, (w, a) in where.items()}
+    tabs = "".join(f'<a href="/exceptions?tab={k}" class="{"on" if k == tab else ""}">{label} {counts[k]}</a>'
+                   for k, label in (("pending", "승인 대기"), ("approved", "승인됨"), ("expiring", "14일 내 만료"),
+                                    ("all", "전체")))
+    body_rows = "".join(exception_row_html(h, x, back=f"/exceptions?tab={tab}") for x in rows)
+    body = f"""<header><div><h1>위험 수용</h1><div class="sub">단말에서 요청한 예외와 관리자가 등록한 위험 수용</div></div></header>
+<section class="card"><div class="tabs">{tabs}</div>
+<div class="scroll"><table class="list"><thead><tr><th>상태</th><th>PC</th><th>항목</th><th>사유</th><th>요청</th><th>결정</th><th></th></tr></thead>
+<tbody>{body_rows or '<tr><td colspan=7>없음</td></tr>'}</tbody></table></div>
+<p class="note">승인하면 해당 단말의 그 항목은 만료일까지 점수 계산에서 빠집니다 (기본 {EXC_DEFAULT_DAYS}일, 최대 {EXC_MAX_DAYS}일).
+주의 상태로 승인한 항목이 나중에 취약으로 나빠지면 위험 수용이 적용되지 않습니다.</p></section>"""
+    return h.html(h.page("위험 수용", body, "exc"))
+
+
+def _safe_back(v: str, default="/exceptions") -> str:
+    return v if re.fullmatch(r"/(exceptions(\?tab=\w+)?|devices/\d+)", v or "") else default
+
+
+def exception_decide(h: Handler, xid):
+    action = h.f.get("action")
+    note = clean_text(h.f.get("note"), 500)
+    back = _safe_back(h.f.get("back", ""))
+    sep = "&" if "?" in back else "?"
+    try:
+        days = min(max(int(h.f.get("days") or EXC_DEFAULT_DAYS), 1), EXC_MAX_DAYS)
+    except ValueError:
+        days = EXC_DEFAULT_DAYS
+    user = h.sess["username"]
+    with h.server.db.tx() as c:
+        x = c.execute("SELECT e.*, d.hostname FROM exceptions e JOIN devices d ON d.id=e.device_id WHERE e.id=?",
+                      (int(xid),)).fetchone()
+        if not x:
+            return h.redirect(back + sep + urlencode({"err": "요청을 찾을 수 없습니다."}))
+        what = f"{x['hostname']} {x['check_id']}"
+        if action == "approve" and x["status"] == "pending":
+            until = (date.today() + timedelta(days=days)).isoformat()
+            c.execute("UPDATE exceptions SET status='approved', decided=?, decided_by=?, decision_note=?, expires=?, "
+                      "updated=? WHERE id=?", (now(), user, note, until, now(), x["id"]))
+            msg = f"승인했습니다 ({until}까지)."
+            DB.audit(c, user, "위험 수용 승인", f"{what} ~{until}", h.ip)
+        elif action == "reject" and x["status"] == "pending":
+            if not note:
+                return h.redirect(back + sep + urlencode({"err": "반려 사유를 메모에 입력하세요."}))
+            c.execute("UPDATE exceptions SET status='rejected', decided=?, decided_by=?, decision_note=?, updated=? "
+                      "WHERE id=?", (now(), user, note, now(), x["id"]))
+            msg = "반려했습니다."
+            DB.audit(c, user, "예외 요청 반려", what, h.ip)
+        elif action == "revoke" and x["status"] == "approved":
+            c.execute("UPDATE exceptions SET status='revoked', decided=?, decided_by=?, updated=? WHERE id=?",
+                      (now(), user, now(), x["id"]))
+            msg = "위험 수용을 취소했습니다."
+            DB.audit(c, user, "위험 수용 취소", what, h.ip)
+        else:
+            return h.redirect(back + sep + urlencode({"err": "이미 처리된 요청입니다."}))
+        refresh_device_score(c, x["device_id"])
+    return h.redirect(back + sep + urlencode({"ok": msg}))
+
+
+def device_exception_create(h: Handler, did):
+    """관리자가 단말 요청 없이 직접 위험 수용을 등록합니다 (구버전 단말에도 서버 점수에 바로 반영)."""
+    check_id = h.f.get("check_id", "")
+    reason = clean_text(h.f.get("reason"), EXC_REASON_MAX)
+    back = f"/devices/{int(did)}"
+    try:
+        days = min(max(int(h.f.get("days") or EXC_DEFAULT_DAYS), 1), EXC_MAX_DAYS)
+    except ValueError:
+        days = EXC_DEFAULT_DAYS
+    if len(reason) < EXC_REASON_MIN:
+        return h.redirect(back + "?" + urlencode({"err": f"사유를 {EXC_REASON_MIN}자 이상 입력하세요."}))
+    user = h.sess["username"]
+    with h.server.db.tx() as c:
+        dev = c.execute("SELECT hostname FROM devices WHERE id=?", (int(did),)).fetchone()
+        cur = {r.id: r for r in (latest_results(c, int(did)) or [])}
+        if not dev or check_id not in cur or cur[check_id].status not in (FAIL, WARN):
+            return h.redirect(back + "?" + urlencode({"err": "최근 진단에서 취약하거나 주의인 항목만 등록할 수 있습니다."}))
+        if c.execute("SELECT 1 FROM exceptions WHERE device_id=? AND check_id=? AND status IN ('pending','approved')",
+                     (int(did), check_id)).fetchone():
+            return h.redirect(back + "?" + urlencode({"err": "이미 진행 중인 요청이나 위험 수용이 있습니다."}))
+        until = (date.today() + timedelta(days=days)).isoformat()
+        r = cur[check_id]
+        c.execute("INSERT INTO exceptions(device_id,check_id,req_status,req_detail,reason,requester,request_uuid,source,"
+                  "status,created,decided,decided_by,expires,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                  (int(did), check_id, r.status, (r.detail or "").splitlines()[0][:300] if r.detail else "", reason,
+                   user, secrets.token_hex(16), "admin", "approved", now(), now(), user, until, now()))
+        DB.audit(c, user, "위험 수용 등록", f"{dev['hostname']} {check_id} ~{until}", h.ip)
+        refresh_device_score(c, int(did))
+    return h.redirect(back + "?" + urlencode({"ok": f"{check_id} 위험 수용을 등록했습니다 ({until}까지)."}))
 
 
 def device_delete(h: Handler, did):
@@ -1058,6 +1410,7 @@ ROUTES = [
     ("POST", r"/api/v1/report", api_report, "agent"),
     ("GET", r"/api/v1/commands", api_commands, "agent"),
     ("POST", r"/api/v1/commands/(\d+)", api_command_result, "agent"),
+    ("POST", r"/api/v1/exceptions", api_exception_create, "agent"),
     ("GET", r"/static/app\.css", static_css, "public"),
     ("GET", r"/static/app\.js", static_js, "public"),
     ("GET", r"/static/logo\.png", static_logo, "public"),
@@ -1076,6 +1429,9 @@ ROUTES = [
     ("POST", r"/devices/(\d+)/group", device_group, "admin"),
     ("POST", r"/devices/(\d+)/status", device_status, "admin"),
     ("POST", r"/devices/(\d+)/delete", device_delete, "admin"),
+    ("GET", r"/exceptions", exceptions_page, "admin"),
+    ("POST", r"/exceptions/(\d+)/decide", exception_decide, "admin"),
+    ("POST", r"/devices/(\d+)/exceptions", device_exception_create, "admin"),
     ("GET", r"/settings", settings_page, "admin"),
     ("POST", r"/settings/token", settings_token, "admin"),
     ("POST", r"/settings/policy", settings_policy, "admin"),

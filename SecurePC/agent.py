@@ -26,8 +26,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 
-from checks import (CHECKS, ERROR, FAIL, NA, PASS, STATUS_LABEL, WARN, collect_services,
-                    collect_sysinfo, run_check, summarize)
+from checks import (CHECKS, ERROR, FAIL, NA, PASS, STATUS_LABEL, WARN, Result, apply_exceptions,
+                    collect_services, collect_sysinfo, run_check, summarize)
 from collector import Collector, CollectorError
 from report import render, render_dashboard
 import client
@@ -107,7 +107,7 @@ def setup_logging(quiet: bool):
 
 
 # ===================================================================== scan
-def run(c, workers: int = 6, progress=print):
+def run(c, workers: int = 6, progress=print, exceptions: list[dict] | None = None):
     started = time.time()
     is_admin = c.is_admin()
     progress("시스템 정보 수집 중...")
@@ -130,6 +130,7 @@ def run(c, workers: int = 6, progress=print):
             progress(f"  [{STATUS_LABEL[res.status]:^5}] {res.id} {res.title}")
     results.sort(key=lambda r: r.id)
     services = collect_services(c)
+    apply_exceptions(results, exceptions or [])   # 관리자가 승인한 위험 수용 (서버에서 받은 목록)
     summary = summarize(results)
     meta = {
         "version": VERSION,
@@ -170,13 +171,19 @@ def save(out_dir: Path, results, summary, sysinfo, software, meta, services=None
 
 
 def _history_entry(meta, summary, results, report_name) -> dict:
+    def st(r):
+        status, acc = (r["status"], r.get("accepted")) if isinstance(r, dict) else (r.status, r.accepted)
+        return "ACCEPTED" if acc and status in (FAIL, WARN) else status
+
+    def rid(r):
+        return r["id"] if isinstance(r, dict) else r.id
+
     return {
         "time": meta["generated_at"], "score": summary["score"], "grade": summary["grade"],
         "counts": summary["counts"], "report": report_name, "version": meta.get("version"),
-        "fail": [r["id"] if isinstance(r, dict) else r.id for r in results
-                 if (r["status"] if isinstance(r, dict) else r.status) == FAIL],
-        "warn": [r["id"] if isinstance(r, dict) else r.id for r in results
-                 if (r["status"] if isinstance(r, dict) else r.status) == WARN],
+        "fail": [rid(r) for r in results if st(r) == FAIL],
+        "warn": [rid(r) for r in results if st(r) == WARN],
+        "accepted": [rid(r) for r in results if st(r) == "ACCEPTED"],
     }
 
 
@@ -219,6 +226,72 @@ def _prune(out_dir: Path):
                 pass
 
 
+# ============================================================== 위험 수용 동기화
+def exceptions_path(dd: Path) -> Path:
+    return dd / "exceptions.json"
+
+
+def load_exceptions(dd: Path) -> list[dict]:
+    """서버에서 받은 위험 수용 목록 (SYSTEM이 쓰고, 사용자는 읽기만 합니다)."""
+    try:
+        d = json.loads(exceptions_path(dd).read_text(encoding="utf-8"))
+        items = d.get("items") if isinstance(d, dict) else None
+        return [x for x in items if isinstance(x, dict)] if isinstance(items, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def sync_exceptions(dd: Path, res: dict) -> bool:
+    """poll 응답의 위험 수용 상태를 저장하고, 바뀌었으면 최신 보고서와 대시보드를 다시 만듭니다.
+
+    응답에 'exceptions' 키가 없으면(0.5.x 서버) 아무것도 바꾸지 않습니다. 빈 목록과 구분합니다.
+    """
+    if not isinstance(res, dict) or not isinstance(res.get("exceptions"), list):
+        return False
+    rev = str(res.get("exceptions_rev") or "")
+    path = exceptions_path(dd)
+    try:
+        old = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(old, dict) and old.get("rev") == rev and rev:
+            return False
+    except (OSError, ValueError):
+        pass
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"rev": rev, "synced": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                               "items": res["exceptions"]}, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, path)
+    rerender_latest(dd / "reports", load_exceptions(dd))
+    log.info("위험 수용 상태가 바뀌어 최신 보고서를 다시 만들었습니다.")
+    return True
+
+
+def rerender_latest(out_dir: Path, exceptions: list[dict]) -> bool:
+    """다시 진단하지 않고 최신 결과에 위험 수용을 반영해 latest.*, dashboard.html, 이력을 갱신합니다."""
+    latest = out_dir / "latest.json"
+    try:
+        payload = json.loads(latest.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    fields = ("id", "category", "title", "severity", "status", "detail", "remediation", "data")
+    results = [Result(**{k: r.get(k) for k in fields}) for r in payload.get("results") or []
+               if isinstance(r, dict) and r.get("status") in STATUS_LABEL]
+    apply_exceptions(results, exceptions)
+    summary = summarize(results)
+    meta = payload.get("meta") or {}
+    payload.update({"summary": summary, "results": [r.to_dict() for r in results]})
+    tmp = latest.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    os.replace(tmp, latest)
+    sysinfo, software, services = payload.get("system") or {}, payload.get("software") or [], payload.get("services")
+    (out_dir / "latest.html").write_text(render(results, summary, sysinfo, software, meta, services), encoding="utf-8")
+    history = load_history(out_dir)
+    if history and history[-1].get("time") == meta.get("generated_at"):
+        history[-1] = _history_entry(meta, summary, results, history[-1].get("report", ""))
+        (out_dir / "history.json").write_text(json.dumps(history, ensure_ascii=False, indent=1), encoding="utf-8")
+    (out_dir / "dashboard.html").write_text(render_dashboard(history, results, summary, meta), encoding="utf-8")
+    return True
+
+
 def cmd_scan(args) -> int:
     try:
         c = Collector(offline=args.offline)
@@ -232,7 +305,8 @@ def cmd_scan(args) -> int:
         log.warning("※ 관리자 권한이 아닙니다. 일부 항목은 '점검 불가'로 표시됩니다.\n")
 
     progress = (lambda m: None) if args.quiet else print
-    results, summary, sysinfo, software, meta, services = run(c, args.workers, progress)
+    results, summary, sysinfo, software, meta, services = run(c, args.workers, progress,
+                                                              exceptions=load_exceptions(data_dir()))
     out_dir = Path(args.output) if args.output else data_dir() / "reports"
     if not args.output and not _writable(out_dir):
         out_dir = user_dir() / "reports"
@@ -505,6 +579,14 @@ def _scan_subprocess() -> bool:
         return False
 
 
+def _on_poll_response(res: dict):
+    """poll 응답의 추가 정보 처리 (위험 수용 상태, 자동 업데이트)."""
+    try:
+        sync_exceptions(data_dir(), res)
+    except (OSError, ValueError, TypeError) as e:
+        log.warning(f"위험 수용 상태 저장 실패: {e}")
+
+
 def cmd_poll(args) -> int:
     cfg = client.load_config(data_dir())
     if not client.registered(cfg):
@@ -512,7 +594,7 @@ def cmd_poll(args) -> int:
             print("관리 서버에 등록되어 있지 않습니다.")
         return 0
     try:
-        done = client.poll(data_dir(), cfg, _scan_subprocess, install_daily)
+        done = client.poll(data_dir(), cfg, _scan_subprocess, install_daily, on_response=_on_poll_response)
     except client.ServerError as e:
         log.warning(f"서버 동기화 실패: {e}")
         return 1

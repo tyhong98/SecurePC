@@ -305,3 +305,49 @@ class ChecksTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RiskAcceptanceTest(unittest.TestCase):
+    def mk(self, id, status, sev="high"):
+        return checks.Result(id, "계정", id, sev, status, "detail", "fix")
+
+    def test_accepted_items_excluded_from_score(self):
+        base = [self.mk("A", PASS), self.mk("B", FAIL), self.mk("C", WARN, "low")]
+        s0 = checks.summarize(base)
+        self.assertTrue(s0["high_fail"])
+        checks.apply_exceptions(base, [{"id": 1, "check_id": "B", "status": "approved", "req_status": FAIL,
+                                        "until": "2027-03-01", "by": "admin"}])
+        s1 = checks.summarize(base)
+        self.assertEqual(base[1].status, FAIL)            # 원래 결과는 유지
+        self.assertEqual(checks.effective_status(base[1]), checks.ACCEPTED)
+        self.assertEqual(s1["counts"][FAIL], 0)
+        self.assertEqual(s1["counts"][checks.ACCEPTED], 1)
+        self.assertFalse(s1["high_fail"])
+        # 분모에서 빠짐: PASS(3) + WARN(1*0.5) / 4
+        self.assertEqual(s1["score"], round(3.5 / 4 * 100))
+        self.assertGreater(s1["score"], s0["score"])
+
+    def test_warn_exception_does_not_cover_fail(self):
+        r = [self.mk("B", FAIL)]
+        checks.apply_exceptions(r, [{"id": 1, "check_id": "B", "status": "approved", "req_status": WARN}])
+        self.assertIsNone(r[0].accepted)
+
+    def test_only_approved_and_failing_items(self):
+        r = [self.mk("A", PASS), self.mk("B", FAIL)]
+        checks.apply_exceptions(r, [{"check_id": "A", "status": "approved"},
+                                    {"check_id": "B", "status": "pending"}])
+        self.assertIsNone(r[0].accepted)
+        self.assertIsNone(r[1].accepted)
+
+    def test_all_accepted_has_no_grade(self):
+        r = [self.mk("B", FAIL), self.mk("N", NA)]
+        checks.apply_exceptions(r, [{"check_id": "B", "status": "approved"}])
+        s = checks.summarize(r)
+        self.assertEqual(s["grade"], "-")
+        html = render(r, s, {}, [], {"generated_at": "now", "elapsed": 0})
+        self.assertIn("위험 수용", html)
+
+    def test_to_dict_keeps_accepted(self):
+        r = self.mk("B", FAIL)
+        r.accepted = {"id": 3, "until": None, "by": "x", "note": None}
+        self.assertEqual(r.to_dict()["accepted"]["id"], 3)

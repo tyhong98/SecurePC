@@ -3,9 +3,11 @@ from __future__ import annotations
 
 from html import escape
 
-from checks import FAIL, NA, PASS, SEVERITY_LABEL, STATUS_LABEL, WARN, ERROR
+from checks import ACCEPTED, FAIL, NA, PASS, SEVERITY_LABEL, STATUS_LABEL, WARN, ERROR, effective_status
 
-STATUS_ORDER = {FAIL: 0, WARN: 1, ERROR: 2, PASS: 3, NA: 4}
+STATUS_ORDER = {FAIL: 0, WARN: 1, ERROR: 2, ACCEPTED: 3, PASS: 4, NA: 5}
+LABEL = {**STATUS_LABEL, ACCEPTED: "위험 수용"}
+TILE_ORDER = (FAIL, WARN, PASS, ACCEPTED, ERROR, NA)
 SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 SYSINFO_LABELS = [
@@ -18,7 +20,7 @@ SYSINFO_LABELS = [
 
 CSS = """
 :root{--bg:#f6f7f9;--card:#fff;--ink:#1d2330;--muted:#5d6678;--line:#e3e6ec;
---pass:#1f8a4c;--warn:#b7791f;--fail:#c53030;--na:#718096;--err:#6b46c1;--accent:#2b6cb0}
+--pass:#1f8a4c;--warn:#b7791f;--fail:#c53030;--na:#718096;--err:#6b46c1;--acc:#2c7a7b;--accent:#2b6cb0}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.6 "Malgun Gothic","Apple SD Gothic Neo",
 "Segoe UI",system-ui,sans-serif}
@@ -50,7 +52,8 @@ table.list td{border-bottom:1px solid var(--line);padding:8px 10px;vertical-alig
 .badge{display:inline-block;min-width:64px;text-align:center;border-radius:999px;padding:2px 10px;
 font-size:12px;font-weight:700;color:#fff}
 .b-PASS{background:var(--pass)}.b-WARN{background:var(--warn)}.b-FAIL{background:var(--fail)}
-.b-NA{background:var(--na)}.b-ERROR{background:var(--err)}
+.b-NA{background:var(--na)}.b-ERROR{background:var(--err)}.b-ACCEPTED{background:var(--acc)}
+.accept{background:#e6fffa;border:1px solid #81e6d9;border-radius:8px;padding:8px 12px;margin:8px 0;white-space:pre-wrap}
 .sev{font-size:12px;border:1px solid var(--line);border-radius:6px;padding:1px 7px;color:var(--muted)}
 .sev-high{color:var(--fail);border-color:#f1b5b5}
 details.item{border-bottom:1px solid var(--line)}
@@ -93,11 +96,26 @@ document.getElementById('expand').addEventListener('click',e=>{e.preventDefault(
  items.forEach(d=>d.open=open);});
 """
 
-COLORS = {PASS: "var(--pass)", WARN: "var(--warn)", FAIL: "var(--fail)", NA: "var(--na)", ERROR: "var(--err)"}
+COLORS = {PASS: "var(--pass)", WARN: "var(--warn)", FAIL: "var(--fail)", NA: "var(--na)", ERROR: "var(--err)",
+          ACCEPTED: "var(--acc)"}
 
 
 def _e(v) -> str:
     return escape("" if v is None else str(v))
+
+
+def _tiles(counts: dict) -> str:
+    return "".join(
+        f'<div class="tile" style="border-top:3px solid {COLORS[s]}"><b>{counts.get(s, 0)}</b><span>{LABEL[s]}</span></div>'
+        for s in TILE_ORDER if s != ACCEPTED or counts.get(s))
+
+
+def _accept_html(res) -> str:
+    a = res.accepted or {}
+    note = f"\n메모: {a['note']}" if a.get("note") else ""
+    return (f'<h4>위험 수용</h4><div class="accept">원래 결과: {_e(LABEL[res.status])} · 승인: {_e(a.get("by"))}'
+            f' · 만료: {_e(a.get("until") or "-")}{_e(note)}\n'
+            f'관리자가 위험을 수용하기로 승인해 점수 계산에서 제외했습니다. 만료되면 다시 반영됩니다.</div>')
 
 
 def _table(rows: list[dict]) -> str:
@@ -163,18 +181,18 @@ def render(results, summary: dict, sysinfo: dict, software: list[dict], meta: di
     ring = (f'<svg width="180" height="180"><circle cx="90" cy="90" r="{r}" fill="none" stroke="#e3e6ec" '
             f'stroke-width="14"/><circle cx="90" cy="90" r="{r}" fill="none" stroke="{_score_color(score)}" '
             f'stroke-width="14" stroke-linecap="round" stroke-dasharray="{circ * score / 100:.1f} {circ:.1f}"/></svg>')
+    if summary.get("grade") == "-":
+        score = "-"   # 평가 대상이 모두 위험 수용 또는 해당 없음
 
     counts = summary["counts"]
-    tiles = "".join(
-        f'<div class="tile" style="border-top:3px solid {COLORS[s]}"><b>{counts[s]}</b><span>{STATUS_LABEL[s]}</span></div>'
-        for s in (FAIL, WARN, PASS, ERROR, NA))
+    tiles = _tiles(counts)
 
     cat_rows = ""
     for cat, c in summary["categories"].items():
         total = sum(c.values()) or 1
         segs = "".join(f'<i style="width:{c[s] / total * 100:.1f}%;background:{COLORS[s]}"></i>'
-                       for s in (FAIL, WARN, PASS, ERROR, NA) if c[s])
-        text = " · ".join(f"{STATUS_LABEL[s]} {c[s]}" for s in (FAIL, WARN, PASS) if c[s])
+                       for s in TILE_ORDER if c.get(s))
+        text = " · ".join(f"{LABEL[s]} {c[s]}" for s in (FAIL, WARN, PASS, ACCEPTED) if c.get(s))
         cat_rows += (f'<tr><td style="width:120px">{_e(cat)}</td><td><div class="bar">{segs}</div></td>'
                      f'<td style="width:190px;padding-left:12px;color:var(--muted);font-size:13px">{_e(text)}</td></tr>')
 
@@ -187,24 +205,27 @@ def render(results, summary: dict, sysinfo: dict, software: list[dict], meta: di
                    '위험도 <b>상</b> 항목 중 취약한 항목이 있습니다. 아래 빨간색 항목을 먼저 조치하세요.</div>')
 
     items = ""
-    for res in sorted(results, key=lambda x: (STATUS_ORDER[x.status], SEVERITY_ORDER[x.severity], x.id)):
+    for res in sorted(results, key=lambda x: (STATUS_ORDER[effective_status(x)], SEVERITY_ORDER[x.severity], x.id)):
+        st = effective_status(res)
         sev_cls = "sev sev-high" if res.severity == "high" else "sev"
         show_fix = res.status in (FAIL, WARN, ERROR)
         body = f"<h4>진단 결과</h4><p>{_e(res.detail)}</p>"
+        if st == ACCEPTED:
+            body += _accept_html(res)
         if isinstance(res.data, list) and res.data and isinstance(res.data[0], dict):
             body += _table(res.data)
         body += f'<h4>{"조치 방법" if show_fix else "권고 사항"}</h4><div class="fix">{_e(res.remediation)}</div>'
         items += (
-            f'<details class="item" data-status="{res.status}"{" open" if res.status == FAIL else ""}>'
-            f'<summary><span class="badge b-{res.status}">{STATUS_LABEL[res.status]}</span>'
+            f'<details class="item" data-status="{st}"{" open" if st == FAIL else ""}>'
+            f'<summary><span class="badge b-{st}">{LABEL[st]}</span>'
             f'<span class="id">{_e(res.id)}</span><span><b>{_e(res.title)}</b></span>'
             f'<span class="cat">{_e(res.category)}</span>'
             f'<span class="{sev_cls}">{SEVERITY_LABEL[res.severity]}</span></summary>'
             f'<div class="body">{body}</div></details>')
 
     filters = '<button class="on" data-f="all">전체</button>' + "".join(
-        f'<button data-f="{s}">{STATUS_LABEL[s]} {counts[s]}</button>'
-        for s in (FAIL, WARN, PASS, ERROR, NA) if counts[s])
+        f'<button data-f="{s}">{LABEL[s]} {counts[s]}</button>'
+        for s in TILE_ORDER if counts.get(s))
 
     info = "".join(f"<div><dt>{label}</dt><dd>{_e(sysinfo.get(k))}</dd></div>"
                    for k, label in SYSINFO_LABELS if sysinfo.get(k) not in (None, ""))
@@ -227,7 +248,7 @@ def render(results, summary: dict, sysinfo: dict, software: list[dict], meta: di
  <div class="ring">{ring}<div class="val"><span class="num">{score}</span><span class="grade">등급 {summary["grade"]}</span></div></div>
  <div><div class="tiles">{tiles}</div><table class="cats">{cat_rows}</table>
  <div class="note">점수 = 위험도 가중치(상 3, 중 2, 하 1) 기준 획득 비율. 양호는 100%, 주의는 50%, 취약은 0%를 얻고,
- 해당 없음·점검 불가는 제외합니다. 위험도 상 항목이 취약하면 등급은 최대 C입니다.</div></div>
+ 해당 없음·점검 불가·위험 수용은 제외합니다. 위험도 상 항목이 취약하면 등급은 최대 C입니다.</div></div>
 </section>
 <section class="card"><h2>진단 항목</h2>
  <div class="filters">{filters}<button id="expand" style="margin-left:auto">모두 펼치기/접기</button></div>
@@ -288,23 +309,34 @@ def render_dashboard(history: list[dict], results, summary: dict, meta: dict) ->
         delta_html = (f'<span style="color:{color};font-weight:700">{"+" if d > 0 else ""}{d}점</span>'
                       f' <span class="sub">이전 진단({_e(prev["time"])}) 대비</span>')
         new_fail = [i for i in cur["fail"] if i not in prev.get("fail", [])]
-        fixed = [i for i in prev.get("fail", []) + prev.get("warn", [])
-                 if i not in cur["fail"] + cur["warn"]]
+        gone = [i for i in prev.get("fail", []) + prev.get("warn", []) if i not in cur["fail"] + cur["warn"]]
+        accepted = [i for i in gone if i in cur.get("accepted", [])]
+        fixed = [i for i in gone if i not in accepted]
         rows = "".join(f'<li><span class="badge b-FAIL">새 취약</span> {_e(i)} {_e(titles.get(i, ""))}</li>'
                        for i in new_fail)
         rows += "".join(f'<li><span class="badge b-PASS">해결</span> {_e(i)} {_e(titles.get(i, ""))}</li>'
                         for i in fixed)
+        rows += "".join(f'<li><span class="badge b-ACCEPTED">위험 수용</span> {_e(i)} {_e(titles.get(i, ""))}</li>'
+                        for i in accepted)
         changes = f'<ul class="chg">{rows}</ul>' if rows else '<p class="sub">이전 진단과 비교해 바뀐 항목이 없습니다.</p>'
 
-    issues = ""
+    issues = acc_rows = ""
     for r in sorted(results, key=lambda x: (STATUS_ORDER[x.status], SEVERITY_ORDER[x.severity], x.id)):
         if r.status not in (FAIL, WARN):
+            continue
+        if effective_status(r) == ACCEPTED:
+            a = r.accepted or {}
+            acc_rows += (f'<tr><td><span class="badge b-ACCEPTED">위험 수용</span></td><td class="id">{_e(r.id)}</td>'
+                         f'<td><b>{_e(r.title)}</b><div class="sub">원래 결과 {_e(LABEL[r.status])} · 승인 {_e(a.get("by"))}'
+                         f' · 만료 {_e(a.get("until") or "-")}</div></td><td>{SEVERITY_LABEL[r.severity]}</td></tr>')
             continue
         issues += (f'<tr><td><span class="badge b-{r.status}">{STATUS_LABEL[r.status]}</span></td>'
                    f'<td class="id">{_e(r.id)}</td><td><b>{_e(r.title)}</b><div class="sub">'
                    f'{_e(r.detail.splitlines()[0])}</div></td><td>{SEVERITY_LABEL[r.severity]}</td></tr>')
     issues = (f'<table class="list"><tbody>{issues}</tbody></table>' if issues
               else '<p>취약하거나 주의가 필요한 항목이 없습니다.</p>')
+    if acc_rows:
+        issues += f'<h3 style="margin-top:18px">위험 수용 항목</h3><table class="list"><tbody>{acc_rows}</tbody></table>'
 
     hist_rows = ""
     for i, h in enumerate(reversed(history[-60:])):
@@ -318,9 +350,7 @@ def render_dashboard(history: list[dict], results, summary: dict, meta: dict) ->
                       f'<td><a href="{_e(h.get("report", ""))}">보기</a></td></tr>')
 
     counts = summary["counts"]
-    tiles = "".join(
-        f'<div class="tile" style="border-top:3px solid {COLORS[s]}"><b>{counts[s]}</b><span>{STATUS_LABEL[s]}</span></div>'
-        for s in (FAIL, WARN, PASS, ERROR, NA))
+    tiles = _tiles(counts)
     host = _e(meta.get("hostname", ""))
     return f"""<!DOCTYPE html>
 <html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">

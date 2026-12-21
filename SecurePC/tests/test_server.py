@@ -2,6 +2,7 @@
 import gzip
 import http.cookiejar
 import json
+import os
 import re
 import sys
 import tempfile
@@ -19,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent  # noqa: E402
 import client  # noqa: E402
 import server  # noqa: E402
+from checks import FAIL, PASS  # noqa: E402
 from test_checks import INSECURE, SECURE  # noqa: E402
 
 
@@ -217,6 +219,145 @@ class ServerTest(unittest.TestCase):
             client.request({"server": "http://10.0.0.5:8470", "device_id": 1, "device_key": "k"}, "GET", "/x")
         self.assertIn("HTTPS", str(cm.exception))
 
+
+
+class ExceptionFlowTest(unittest.TestCase):
+    """위험 수용: 단말 요청 → 관리자 승인 → 점수에서 제외 → 취소/만료/해소."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.srv = server.make_server("127.0.0.1", 0, Path(cls.tmp.name) / "srv", quiet=True)
+        cls.base = f"http://127.0.0.1:{cls.srv.server_address[1]}"
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        b = cls.b = Browser(cls.base)
+        b.post("/setup", {"username": "admin", "password": "correct-horse-1", "password2": "correct-horse-1"}, False)
+        b.post("/login", {"username": "admin", "password": "correct-horse-1"}, False)
+        cls.dir = Path(cls.tmp.name) / "PC-EXC"
+        results, summary, sysinfo, software, meta, services = agent.run(INSECURE, progress=lambda m: None)
+        meta["generated_at"], meta["hostname"] = "2026-12-15 09:00:00", "PC-EXC"
+        agent.save(cls.dir / "reports", results, summary, sysinfo, software, meta, services)
+        token = (Path(cls.tmp.name) / "srv" / "enroll_token.txt").read_text()
+        cls.cfg = client.register(cls.dir, cls.base, token, "0.6.0", "PC-EXC")
+        client.sync(cls.dir, cls.cfg)
+        cls.fail_id = next(r.id for r in results if r.status == FAIL)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        cls.srv.server_close()
+        cls.tmp.cleanup()
+
+    def dev(self):
+        with self.srv.db.tx() as c:
+            return dict(c.execute("SELECT * FROM devices WHERE id=?", (self.cfg["device_id"],)).fetchone())
+
+    def req(self, check_id, reason="업무용 레거시 장비 연동 때문에 필요", uuid=None):
+        return client.request(self.cfg, "POST", "/api/v1/exceptions",
+                              {"request_uuid": uuid or os.urandom(16).hex(), "check_id": check_id,
+                               "reason": reason, "requester": "PC-EXC\\kim"})
+
+    def test_request_approve_revoke(self):
+        before = self.dev()
+        self.assertIn(self.fail_id, json.loads(before["fail_ids"]))
+        # 검증: 짧은 사유, 양호 항목, 없는 항목
+        for cid, reason in ((self.fail_id, "짧음"), ("NOPE-1", "충분히 긴 사유입니다 1234")):
+            with self.assertRaises(client.ServerError):
+                self.req(cid, reason)
+        uid = os.urandom(16).hex()
+        r1 = self.req(self.fail_id, uuid=uid)
+        self.assertEqual(r1["status"], "pending")
+        self.assertEqual(self.req(self.fail_id, uuid=uid)["id"], r1["id"])   # 같은 uuid는 멱등
+        with self.assertRaises(client.ServerError):
+            self.req(self.fail_id)                                          # 진행 중 건이 있으면 거부
+        # 관리자 알림: 메뉴 배지와 목록
+        code, body, _ = self.b.get("/exceptions")
+        self.assertRegex(body, r'class="nbadge">\d+<')
+        self.assertIn("업무용 레거시 장비", body)
+        # CSRF 없는 승인은 거부
+        code, _, _ = self.b.post(f"/exceptions/{r1['id']}/decide", {"action": "approve"}, csrf=False)
+        self.assertEqual(code, 403)
+        self.b.post(f"/exceptions/{r1['id']}/decide", {"action": "approve", "days": "30", "note": "보완 통제 확인"})
+        after = self.dev()
+        self.assertNotIn(self.fail_id, json.loads(after["fail_ids"]))
+        self.assertEqual(after["accepted"], 1)
+        self.assertGreater(after["score"], before["score"])
+        # 단말에는 poll 응답으로 상태가 내려감
+        res = client.request(self.cfg, "GET", "/api/v1/commands")
+        x = next(e for e in res["exceptions"] if e["id"] == r1["id"])
+        self.assertEqual(x["status"], "approved")
+        self.assertTrue(res["exceptions_rev"])
+        # 단말: 다시 진단하지 않고 최신 보고서·대시보드에 반영
+        self.assertTrue(agent.sync_exceptions(self.dir, res))
+        self.assertFalse(agent.sync_exceptions(self.dir, res))             # 같은 rev면 다시 만들지 않음
+        latest = json.loads((self.dir / "reports" / "latest.json").read_text(encoding="utf-8"))
+        self.assertEqual(latest["summary"]["counts"]["ACCEPTED"], 1)
+        self.assertIn("위험 수용", (self.dir / "reports" / "dashboard.html").read_text(encoding="utf-8"))
+        self.assertFalse(agent.sync_exceptions(self.dir, {"commands": []}))  # 구버전 서버 응답은 무시
+        # 새 보고서가 와도 서버가 예외를 다시 적용
+        results, summary, sysinfo, software, meta, services = agent.run(INSECURE, progress=lambda m: None)
+        meta["generated_at"], meta["hostname"] = "2026-12-16 09:00:00", "PC-EXC"
+        agent.save(self.dir / "reports", results, summary, sysinfo, software, meta, services)
+        client.sync(self.dir, self.cfg)
+        self.assertNotIn(self.fail_id, json.loads(self.dev()["fail_ids"]))
+        # 취소하면 점수에 다시 반영
+        self.b.get("/exceptions?tab=approved")
+        self.b.post(f"/exceptions/{r1['id']}/decide", {"action": "revoke"})
+        self.assertIn(self.fail_id, json.loads(self.dev()["fail_ids"]))
+        self.assertEqual(self.dev()["score"], before["score"])
+
+    def test_reject_needs_note_and_blocks_retry(self):
+        cid = [r for r in json.loads(self.dev()["fail_ids"]) if r != self.fail_id][0]
+        r = self.req(cid)
+        self.b.get("/exceptions")
+        code, body, url = self.b.post(f"/exceptions/{r['id']}/decide", {"action": "reject"})
+        self.assertIn("반려 사유", urllib.parse.unquote_plus(url))
+        self.b.post(f"/exceptions/{r['id']}/decide", {"action": "reject", "note": "조치 가능"})
+        with self.assertRaises(client.ServerError) as cm:
+            self.req(cid)
+        self.assertIn("24시간", str(cm.exception))
+
+    def test_expire_and_admin_create(self):
+        did = self.cfg["device_id"]
+        cid = json.loads(self.dev()["fail_ids"])[-1]
+        self.b.get(f"/devices/{did}")
+        self.b.post(f"/devices/{did}/exceptions", {"check_id": cid, "reason": "관리자 직접 등록 테스트", "days": "10"})
+        self.assertNotIn(cid, json.loads(self.dev()["fail_ids"]))
+        with self.srv.db.tx() as c:
+            c.execute("UPDATE exceptions SET expires='2000-01-01' WHERE device_id=? AND check_id=?", (did, cid))
+        code, body, _ = self.b.get("/exceptions?tab=all")
+        self.assertIn("만료", body)
+        self.assertIn(cid, json.loads(self.dev()["fail_ids"]))
+
+    def test_zz_resolved_when_fixed(self):
+        # 마지막에 실행: 조치된(양호) 보고서가 오면 진행 중인 예외가 '해소'로 닫힘
+        with self.srv.db.tx() as c:
+            open_ids = [r["check_id"] for r in c.execute(
+                "SELECT check_id FROM exceptions WHERE device_id=? AND status IN ('pending','approved')",
+                (self.cfg["device_id"],))]
+        if not open_ids:
+            self.req(json.loads(self.dev()["fail_ids"])[0])
+        results, summary, sysinfo, software, meta, services = agent.run(SECURE, progress=lambda m: None)
+        meta["generated_at"], meta["hostname"] = "2026-12-20 09:00:00", "PC-EXC"
+        agent.save(self.dir / "reports", results, summary, sysinfo, software, meta, services)
+        client.sync(self.dir, self.cfg)
+        with self.srv.db.tx() as c:
+            left = c.execute("SELECT COUNT(*) FROM exceptions WHERE device_id=? AND status IN ('pending','approved')",
+                             (self.cfg["device_id"],)).fetchone()[0]
+            resolved = c.execute("SELECT COUNT(*) FROM exceptions WHERE status='resolved'").fetchone()[0]
+        self.assertEqual(left, 0)
+        self.assertGreaterEqual(resolved, 1)
+
+    def test_xss_and_csv_injection(self):
+        cid = json.loads(self.dev()["fail_ids"])[0]
+        with self.srv.db.tx() as c:
+            c.execute("INSERT INTO exceptions(device_id,check_id,reason,requester,status,source,created,updated) "
+                      "VALUES(?,?,?,?,?,?,?,?)", (self.cfg["device_id"], cid + "-X", "<script>x</script> 사유",
+                                                  "=cmd|' /C calc'!A0", "rejected", "agent", "now", "now"))
+        code, body, _ = self.b.get("/exceptions?tab=all")
+        self.assertNotIn("<script>x</script>", body)
+        self.assertEqual(server.csv_safe("=1+1"), "'=1+1")
+        self.assertEqual(server.csv_safe("PC-01"), "PC-01")
 
 if __name__ == "__main__":
     unittest.main()

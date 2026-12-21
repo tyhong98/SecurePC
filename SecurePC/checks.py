@@ -11,6 +11,7 @@ from datetime import date, datetime
 from typing import Any, Callable
 
 PASS, WARN, FAIL, NA, ERROR = "PASS", "WARN", "FAIL", "NA", "ERROR"
+ACCEPTED = "ACCEPTED"   # 위험 수용: status 값이 아니라 summary["counts"]의 별도 키로만 씁니다
 STATUS_LABEL = {PASS: "양호", WARN: "주의", FAIL: "취약", NA: "해당 없음", ERROR: "점검 불가"}
 SEVERITY_LABEL = {"high": "상", "medium": "중", "low": "하"}
 SEVERITY_WEIGHT = {"high": 3, "medium": 2, "low": 1}
@@ -60,6 +61,8 @@ class Result:
     detail: str
     remediation: str
     data: Any = None
+    # 관리자가 승인한 위험 수용 {"id", "until", "by", "note"}. 원래 status(FAIL/WARN)는 그대로 둡니다.
+    accepted: dict | None = None
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -953,23 +956,51 @@ def collect_sysinfo(c) -> dict:
     return info
 
 
+# ============================================================== 위험 수용
+def effective_status(r: Result) -> str:
+    """점수와 목록에 쓰는 상태. 위험 수용된 FAIL/WARN은 ACCEPTED."""
+    return ACCEPTED if r.accepted and r.status in (FAIL, WARN) else r.status
+
+
+def apply_exceptions(results: list[Result], exceptions: list[dict]) -> list[Result]:
+    """승인된 예외를 결과에 붙입니다 (원래 status는 유지).
+
+    exceptions: [{"id", "check_id", "status": "approved", "until", "by", "note", "req_status"}]
+    WARN 상태로 승인된 예외는 결과가 FAIL로 나빠지면 적용하지 않습니다.
+    """
+    active = {x.get("check_id"): x for x in exceptions or [] if x.get("status") == "approved"}
+    for r in results:
+        r.accepted = None
+        x = active.get(r.id)
+        if not x or r.status not in (FAIL, WARN):
+            continue
+        if x.get("req_status") == WARN and r.status == FAIL:
+            continue
+        r.accepted = {k: x.get(k) for k in ("id", "until", "by", "note")}
+    return results
+
+
 # ==================================================================== 점수
 def summarize(results: list[Result]) -> dict:
     counts = {s: 0 for s in STATUS_LABEL}
+    counts[ACCEPTED] = 0
     categories: dict[str, dict] = {}
     total = earned = 0.0
     high_fail = False
     for r in results:
-        counts[r.status] += 1
-        cat = categories.setdefault(r.category, {s: 0 for s in STATUS_LABEL})
-        cat[r.status] += 1
-        if r.status in (PASS, WARN, FAIL):
+        st = effective_status(r)
+        counts[st] += 1
+        cat = categories.setdefault(r.category, {s: 0 for s in (*STATUS_LABEL, ACCEPTED)})
+        cat[st] += 1
+        if st in (PASS, WARN, FAIL):
             w = SEVERITY_WEIGHT[r.severity]
             total += w
-            earned += w if r.status == PASS else w * 0.5 if r.status == WARN else 0
-            high_fail |= r.status == FAIL and r.severity == "high"
+            earned += w if st == PASS else w * 0.5 if st == WARN else 0
+            high_fail |= st == FAIL and r.severity == "high"
     score = round(earned / total * 100) if total else 0
     grade = next(g for t, g in ((90, "A"), (75, "B"), (60, "C"), (40, "D"), (0, "F")) if score >= t)
+    if not total and counts[ACCEPTED]:
+        score, grade = 100, "-"   # 평가 대상이 모두 위험 수용 또는 해당 없음: 등급 없음
     if high_fail and grade in ("A", "B"):
         grade = "C"  # 위험도 '상' 항목이 취약하면 최고 C 등급
     return {"score": score, "grade": grade, "counts": counts, "categories": categories,
