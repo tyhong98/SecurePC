@@ -38,7 +38,7 @@ ROOT = Path(__file__).resolve().parent
 PY_VERSION = "3.12.10"          # 내장할 Windows Python 버전 (NuGet 'python' 패키지)
 NUGET_URL = f"https://api.nuget.org/v3-flatcontainer/python/{PY_VERSION}/python.{PY_VERSION}.nupkg"
 AGENT_FILES = ["agent.py", "checks.py", "collector.py", "report.py", "tray.py", "client.py", "server.py",
-               "updater.py"]
+               "updater.py", "exreq.py"]
 SHIM_NAMES = ["agent.py", "tray.py", "server.py"]   # <설치>\agent\에 놓이는 고정 진입점
 KEYS_DIR = ROOT / "installer" / "update_keys"
 MIN_RUNTIME = "3.12"

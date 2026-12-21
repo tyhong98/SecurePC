@@ -50,7 +50,7 @@ from checks import (ACCEPTED, CHECKS, ERROR, FAIL, NA, PASS, SEVERITY_LABEL, STA
                     apply_exceptions, effective_status, summarize)
 from report import CSS as REPORT_CSS, render as render_report  # noqa: E402
 
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 APP_NAME = "SecurePC"
 DEFAULT_PORT = 8470
 SESSION_HOURS = 8
@@ -144,8 +144,11 @@ CREATE TABLE IF NOT EXISTS exceptions(
   UNIQUE(device_id, request_uuid));
 CREATE UNIQUE INDEX IF NOT EXISTS ux_exc_active ON exceptions(device_id, check_id) WHERE status IN ('pending','approved');
 CREATE INDEX IF NOT EXISTS ix_exc_status ON exceptions(status);
+CREATE TABLE IF NOT EXISTS update_notes(version TEXT PRIMARY KEY, note TEXT, updated TEXT, by TEXT);
+CREATE TABLE IF NOT EXISTS update_history(id INTEGER PRIMARY KEY AUTOINCREMENT, time TEXT, actor TEXT, action TEXT,
+  version TEXT, grp TEXT, note TEXT);
 """
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 def migrate(c):
@@ -160,6 +163,10 @@ def migrate(c):
         for col in ("update_version", "update_status", "update_msg", "update_time"):
             if col not in cols:
                 c.execute(f"ALTER TABLE devices ADD COLUMN {col} TEXT DEFAULT ''")
+    if ver < 4:
+        cols = {r["name"] for r in c.execute("PRAGMA table_info(exceptions)")}
+        if "req_days" not in cols:   # 요청한 기간 (일, 0 = 영구, NULL = 지정 안 함)
+            c.execute("ALTER TABLE exceptions ADD COLUMN req_days INTEGER")
     if ver < SCHEMA_VERSION:
         c.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
@@ -269,7 +276,44 @@ def payload_results(payload: dict) -> list[Result]:
 # ================================================================ 위험 수용 (예외)
 EXC_KO = {"pending": "승인 대기", "approved": "승인됨", "rejected": "반려", "expired": "만료", "revoked": "취소",
           "resolved": "해소", "cancelled": "철회"}
-EXC_DEFAULT_DAYS, EXC_MAX_DAYS = 90, 365
+EXC_DEFAULT_DAYS, EXC_MAX_DAYS = 90, 3650
+EXC_PERIODS = [30, 90, 180, 365, 730, 0]     # 선택지 (0 = 영구)
+
+
+def parse_days(v, default=EXC_DEFAULT_DAYS):
+    """기간 입력 → 일수 (0 = 영구). 잘못된 값은 default."""
+    sv = str(v if v is not None else "").strip()
+    if sv in ("0", "permanent", "영구"):
+        return 0
+    try:
+        return min(max(int(sv), 1), EXC_MAX_DAYS)
+    except ValueError:
+        return default
+
+
+def days_label(days) -> str:
+    if days is None or days == "":
+        return "지정 안 함"
+    d = int(days)
+    if d == 0:
+        return "영구"
+    return f"{d // 365}년" if d % 365 == 0 else f"{d}일"
+
+
+def until_for(days: int):
+    """만료일 (영구면 None)."""
+    return None if days == 0 else (date.today() + timedelta(days=days)).isoformat()
+
+
+def until_label(until) -> str:
+    return f"{until}까지" if until else "영구"
+
+
+def period_select(name="days", selected=EXC_DEFAULT_DAYS) -> str:
+    sel = selected if selected in EXC_PERIODS else EXC_DEFAULT_DAYS
+    return (f'<select name="{name}" title="수용 기간">' + "".join(
+        f'<option value="{d}" {"selected" if d == sel else ""}>{days_label(d)}</option>' for d in EXC_PERIODS)
+        + "</select>")
 EXC_REASON_MIN, EXC_REASON_MAX = 10, 1000
 EXC_MAX_PENDING = 20            # 단말당 대기 중인 요청 상한
 EXC_RETRY_HOURS = 24            # 반려 후 같은 항목 재요청 제한
@@ -344,7 +388,8 @@ def device_exception_state(c, device_id) -> list[dict]:
                      "ORDER BY id", (device_id, since)).fetchall()
     return [{"id": r["id"], "check_id": r["check_id"], "status": r["status"], "until": r["expires"],
              "by": r["decided_by"], "note": r["decision_note"], "req_status": r["req_status"],
-             "request_uuid": r["request_uuid"], "reason": r["reason"], "updated": r["updated"]} for r in rows]
+             "request_uuid": r["request_uuid"], "reason": r["reason"], "updated": r["updated"],
+             "req_days": r["req_days"]} for r in rows]
 
 
 def pending_exception_count(c) -> int:
@@ -724,7 +769,7 @@ def api_commands(h: Handler, dev):
             c.execute("UPDATE commands SET status='sent', updated=? WHERE id=?", (now(), r["id"]))
         expire_exceptions(c)
         exc = device_exception_state(c, dev["id"])
-        update = update_offer(c, dev, h.server.db)
+        update = update_offer(c, dev, h.server.db, server_pc=h.is_local())
     resp = {"commands": [{"id": r["id"], "type": r["type"], "args": json.loads(r["args"] or "{}")} for r in rows],
             "poll_seconds": POLL_SECONDS,
             # 0.6.0+: 위험 수용 상태 (구버전 에이전트는 모르는 키를 무시합니다)
@@ -782,14 +827,15 @@ def package_for(db, version: str):
     return _PKG_CACHE["pkg"]
 
 
-def update_offer(c, dev, db=None):
-    """이 단말에 제안할 업데이트. 배포 대상 버전·그룹에 해당하고 현재 버전이 낮을 때만."""
+def update_offer(c, dev, db=None, server_pc=False):
+    """이 단말에 제안할 업데이트. 배포 대상 버전·그룹에 해당하고 현재 버전이 낮을 때만.
+    관리 서버가 설치된 PC(같은 PC에서 접속)는 그룹과 관계없이 항상 포함합니다."""
     import updater
     target = DB.setting(c, "update_target", "")
     if not target or db is None:
         return None
     group = DB.setting(c, "update_group", "")
-    if group and dev.get("grp") != group:
+    if group and dev.get("grp") != group and not server_pc:
         return None
     try:
         if updater.vtuple(dev.get("agent_version") or "0.0.0") >= updater.vtuple(target):
@@ -837,6 +883,33 @@ def api_update_result(h: Handler, dev):
     return h.json({"ok": True})
 
 
+def short_ts(v) -> str:
+    """'2026-12-21 14:05:33' → '26-12-21 14:05'."""
+    try:
+        return datetime.strptime(str(v)[:19], "%Y-%m-%d %H:%M:%S").strftime("%y-%m-%d %H:%M")
+    except ValueError:
+        return str(v or "-")
+
+
+def update_history_add(c, actor, action, version="", grp="", note=""):
+    c.execute("INSERT INTO update_history(time,actor,action,version,grp,note) VALUES(?,?,?,?,?,?)",
+              (now(), actor, action, version, grp, clean_text(note, 300)))
+
+
+def settings_update_note(h: Handler):
+    """버전별 변경 내용 메모 (패키지 안의 notes와 달리 나중에 고칠 수 있습니다)."""
+    version = h.f.get("version", "")
+    note = clean_text(h.f.get("note"), 300)
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        return h.redirect("/settings?" + urlencode({"err": "버전이 올바르지 않습니다."}) + "#updates")
+    with h.server.db.tx() as c:
+        c.execute("INSERT INTO update_notes(version,note,updated,by) VALUES(?,?,?,?) ON CONFLICT(version) "
+                  "DO UPDATE SET note=excluded.note, updated=excluded.updated, by=excluded.by",
+                  (version, note, now(), h.sess["username"]))
+        update_history_add(c, h.sess["username"], "변경 내용 수정", version, "", note)
+    return h.redirect("/settings?" + urlencode({"ok": f"{version} 변경 내용을 저장했습니다."}) + "#updates")
+
+
 def settings_update_upload(h: Handler):
     """관리자 페이지에서 업데이트 패키지(zip)를 올립니다. 서명이 맞지 않으면 거부합니다."""
     import updater
@@ -853,6 +926,8 @@ def settings_update_upload(h: Handler):
     os.replace(tmp, dest)
     with h.server.db.tx() as c:
         DB.audit(c, h.sess["username"], "업데이트 패키지 등록", manifest["version"], h.ip)
+        update_history_add(c, h.sess["username"], "패키지 등록", manifest["version"], "",
+                           str(manifest.get("notes") or ""))
     return h.json({"ok": True, "message": f"{manifest['version']} 패키지를 등록했습니다."})
 
 
@@ -860,13 +935,19 @@ def settings_update_target(h: Handler):
     import updater
     target = h.f.get("target", "").strip()
     group = h.f.get("group", "").strip()[:40]
+    memo = clean_text(h.f.get("note"), 300)
     if target and not package_for(h.server.db, target):
         return h.redirect("/settings?" + urlencode({"err": "해당 버전의 패키지가 없습니다."}) + "#updates")
     with h.server.db.tx() as c:
         DB.set_setting(c, "update_target", target)
         DB.set_setting(c, "update_group", group if target else "")
+        prev = DB.setting(c, "update_target", "")
         DB.audit(c, h.sess["username"], "자동 업데이트 배포 설정",
                  f"{target or '중지'}{' / 그룹 ' + group if target and group else ''}", h.ip)
+        if target:
+            update_history_add(c, h.sess["username"], "배포", target, group or "모든 단말", memo)
+        else:
+            update_history_add(c, h.sess["username"], "배포 중지", prev, "", memo)
     msg = f"{target} 배포를 시작했습니다. 단말은 다음 서버 통신(최대 5분) 때 업데이트합니다." if target else "배포를 중지했습니다."
     return h.redirect("/settings?" + urlencode({"ok": msg}) + "#updates")
 
@@ -880,11 +961,33 @@ def updates_section(h: Handler) -> str:
                           "GROUP BY agent_version ORDER BY agent_version DESC").fetchall()
         fails = c.execute("SELECT id, hostname, update_version, update_status, update_msg, update_time FROM devices "
                           "WHERE update_status IN ('failed','rolled_back') ORDER BY update_time DESC LIMIT 20").fetchall()
+        notes = {r["version"]: r for r in c.execute("SELECT * FROM update_notes")}
+        first_deploy = {r["version"]: r["t"] for r in c.execute(
+            "SELECT version, MIN(time) t FROM update_history WHERE action='배포' GROUP BY version")}
+        hist = c.execute("SELECT * FROM update_history ORDER BY id DESC LIMIT 50").fetchall()
+        done = {r["v"]: r["n"] for r in c.execute(
+            "SELECT update_version v, COUNT(*) n FROM devices WHERE update_status IN ('installed','confirmed') "
+            "GROUP BY update_version")}
     pkgs = update_packages(h.server.db)
     cs = h.csrf()
-    prow = "".join(f'<tr><td>{e(p["version"])}</td><td>{e(p["built"])}</td><td>{p["size"] // 1024} KB</td>'
-                   f'<td>{e(p["notes"])}</td><td><code>{e(p["sha256"][:16])}</code></td></tr>' for p in pkgs) \
-        or '<tr><td colspan="5" class="sub">등록된 패키지가 없습니다.</td></tr>'
+    def note_cell(p):
+        n = notes.get(p["version"])
+        text = n["note"] if n else p["notes"]
+        meta = f'<div class="sub">{e(n["by"])} · {e(short_ts(n["updated"]))} 수정</div>' if n else ""
+        return (f'<form class="exc-form" method="post" action="/settings/updates/note">{cs}'
+                f'<input type="hidden" name="version" value="{e(p["version"])}">'
+                f'<input name="note" value="{e(text)}" maxlength="300" placeholder="수정한 내용을 간단히" style="flex:1;min-width:220px">'
+                f'<button class="btn ghost">저장</button></form>{meta}')
+
+    prow = "".join(f'<tr><td><b>{e(p["version"])}</b>{" <span class=\"nbadge\">배포 중</span>" if p["version"] == target else ""}</td>'
+                   f'<td>{e(short_ts(first_deploy[p["version"]])) if p["version"] in first_deploy else "-"}</td>'
+                   f'<td>{done.get(p["version"], 0)}대</td><td>{e(p["built"])}</td><td>{note_cell(p)}</td>'
+                   f'<td>{p["size"] // 1024} KB<div class="sub"><code>{e(p["sha256"][:12])}</code></div></td></tr>'
+                   for p in pkgs) \
+        or '<tr><td colspan="6" class="sub">등록된 패키지가 없습니다.</td></tr>'
+    hrow = "".join(f'<tr><td>{e(short_ts(r["time"]))}</td><td>{e(r["action"])}</td><td>{e(r["version"] or "-")}</td>'
+                   f'<td>{e(r["grp"] or "-")}</td><td>{e(r["note"] or "")}</td><td>{e(r["actor"])}</td></tr>'
+                   for r in hist)
     vopts = '<option value="">배포 안 함</option>' + "".join(
         f'<option value="{e(p["version"])}" {"selected" if p["version"] == target else ""}>{e(p["version"])}</option>'
         for p in pkgs)
@@ -898,13 +1001,18 @@ def updates_section(h: Handler) -> str:
     return f"""<section class="card" id="updates"><h2>자동 업데이트</h2>
 <p>현재 상태: {state} · 단말 버전: {vstat}</p>
 <p class="note">서명된 업데이트 패키지(SecurePC-Update-버전.zip)만 등록할 수 있습니다. 단말은 5분마다 서버와 통신할 때 새 버전을 받아 검증한 뒤 설치하고, 새 버전이 실행되지 않으면 이전 버전으로 되돌립니다.</p>
-<div class="scroll"><table class="list"><thead><tr><th>버전</th><th>빌드</th><th>크기</th><th>내용</th><th>SHA-256</th></tr></thead><tbody>{prow}</tbody></table></div>
+<div class="scroll"><table class="list"><thead><tr><th>버전</th><th>배포 시점</th><th>설치 완료</th><th>빌드</th><th>변경 내용</th><th>크기</th></tr></thead><tbody>{prow}</tbody></table></div>
 <form class="inline upload" data-upload="/settings/updates/upload" data-csrf="{e(h.sess["csrf"])}">
 <input type="file" accept=".zip" required> <button class="btn ghost">패키지 올리기</button> <span class="upmsg sub"></span></form>
 <form class="inline" method="post" action="/settings/updates/target" data-confirm="선택한 단말에 자동 업데이트를 배포할까요?">{cs}
-<select name="target">{vopts}</select> <select name="group">{gopts}</select> <button class="btn">적용</button></form>
-<p class="note">처음에는 시험용 그룹 하나에 먼저 배포해 확인한 뒤 모든 단말로 넓히세요.</p>
+<select name="target">{vopts}</select> <select name="group">{gopts}</select>
+<input name="note" maxlength="300" placeholder="배포 메모 (선택)" style="min-width:220px"> <button class="btn">적용</button></form>
+<p class="note">처음에는 시험용 그룹 하나에 먼저 배포해 확인한 뒤 모든 단말로 넓히세요.
+<b>서버 PC는 그룹과 관계없이 항상 포함</b>되어, 관리 서버(관리자 페이지)도 함께 새 버전으로 바뀝니다.</p>
 {f'<h3>실패·롤백 단말</h3><div class="scroll"><table class="list"><thead><tr><th>단말</th><th>버전</th><th>결과</th><th>내용</th><th>시각</th></tr></thead><tbody>{frow}</tbody></table></div>' if frow else ""}
+<h3>배포 이력</h3>
+<div class="scroll"><table class="list"><thead><tr><th>시점</th><th>작업</th><th>버전</th><th>대상</th><th>메모</th><th>관리자</th></tr></thead>
+<tbody>{hrow or '<tr><td colspan="6" class="sub">아직 이력이 없습니다.</td></tr>'}</tbody></table></div>
 </section>"""
 
 
@@ -945,11 +1053,12 @@ def api_exception_create(h: Handler, dev):
             return h.json({"error": "rejected", "message": err}, 422)
         r = cur[check_id]
         requester = clean_text(d.get("requester"), 100) or "(알 수 없음)"
+        req_days = parse_days(d.get("days"), None) if d.get("days") is not None else None
         x = c.execute("INSERT INTO exceptions(device_id,check_id,req_status,req_detail,reason,requester,requester_sid,"
-                      "request_uuid,source,status,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                      "request_uuid,source,status,created,updated,req_days) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                       (dev["id"], check_id, r.status, (r.detail or "").splitlines()[0][:300] if r.detail else "",
                        reason, requester, clean_text(d.get("requester_sid"), 100), ruuid, "agent", "pending",
-                       now(), now()))
+                       now(), now(), req_days))
         DB.audit(c, f"agent:{dev['hostname']}/{requester}", "예외 요청", f"{check_id} {TITLES.get(check_id, '')}", h.ip)
     return h.json({"id": x.lastrowid, "status": "pending"})
 
@@ -1292,7 +1401,7 @@ def device_page(h: Handler, did):
     exc_form = (f'<form class="exc-form" method="post" action="/devices/{d["id"]}/exceptions">{h.csrf()}'
                 f'<select name="check_id" required>{opts}</select>'
                 f'<input name="reason" required minlength="{EXC_REASON_MIN}" maxlength="{EXC_REASON_MAX}" placeholder="수용 사유 ({EXC_REASON_MIN}자 이상)" style="flex:1;min-width:240px">'
-                f'<input name="days" type="number" min="1" max="{EXC_MAX_DAYS}" value="{EXC_DEFAULT_DAYS}" required>일'
+                f'{period_select()}'
                 f'<button class="btn ghost">위험 수용 등록</button></form>') if opts else ""
     rep_rows = ""
     for r in reps[:15]:
@@ -1380,11 +1489,15 @@ def exception_row_html(h: Handler, x, show_device=True, back="/exceptions") -> s
     st = x["status"]
     dev = f'<td><a href="/devices/{x["device_id"]}">{e(x["hostname"])}</a></td>' if show_device else ""
     sev = SEVERITY.get(x["check_id"])
-    req = f'{e(x["requester"] or "-")}<div class="sub">{e(x["created"])} · {"관리자 등록" if x["source"] == "admin" else "단말 요청"}</div>'
+    req_days = x["req_days"] if "req_days" in x.keys() else None
+    req = (f'{e(x["requester"] or "-")}<div class="sub">{e(x["created"])} · '
+           f'{"관리자 등록" if x["source"] == "admin" else "단말 요청"}'
+           f'{" · 요청 기간 " + days_label(req_days) if req_days is not None else ""}</div>')
     dec = "-"
     if x["decided_by"]:
+        exp = (" · " + until_label(x["expires"])) if st == "approved" or x["expires"] else ""
         dec = (f'{e(x["decided_by"])}<div class="sub">{e(x["decided"])}'
-               f'{" · 만료 " + e(x["expires"]) if x["expires"] else ""}</div>'
+               f'{e(exp)}</div>'
                + (f'<div class="reason">{e(x["decision_note"])}</div>' if x["decision_note"] else ""))
     cs = h.csrf()
     act = ""
@@ -1392,7 +1505,7 @@ def exception_row_html(h: Handler, x, show_device=True, back="/exceptions") -> s
         act = (f'<form class="exc-form" method="post" action="/exceptions/{x["id"]}/decide">{cs}'
                f'<input type="hidden" name="back" value="{e(back)}">'
                f'<input name="note" maxlength="500" placeholder="메모 (반려 시 필수)">'
-               f'<input name="days" type="number" min="1" max="{EXC_MAX_DAYS}" value="{EXC_DEFAULT_DAYS}">일'
+               f'{period_select(selected=req_days if req_days is not None else EXC_DEFAULT_DAYS)}'
                f'<button class="btn" name="action" value="approve">승인</button>'
                f'<button class="btn ghost" name="action" value="reject">반려</button></form>')
     elif st == "approved":
@@ -1425,7 +1538,7 @@ def exceptions_page(h: Handler):
 <section class="card"><div class="tabs">{tabs}</div>
 <div class="scroll"><table class="list"><thead><tr><th>상태</th><th>PC</th><th>항목</th><th>사유</th><th>요청</th><th>결정</th><th></th></tr></thead>
 <tbody>{body_rows or '<tr><td colspan=7>없음</td></tr>'}</tbody></table></div>
-<p class="note">승인하면 해당 단말의 그 항목은 만료일까지 점수 계산에서 빠집니다 (기본 {EXC_DEFAULT_DAYS}일, 최대 {EXC_MAX_DAYS}일).
+<p class="note">승인하면 해당 단말의 그 항목은 만료일까지 점수 계산에서 빠집니다 (요청한 기간이 기본값으로 선택되며, 승인할 때 바꿀 수 있습니다. "영구"는 취소할 때까지 유지됩니다).
 주의 상태로 승인한 항목이 나중에 취약으로 나빠지면 위험 수용이 적용되지 않습니다.</p></section>"""
     return h.html(h.page("위험 수용", body, "exc"))
 
@@ -1439,10 +1552,7 @@ def exception_decide(h: Handler, xid):
     note = clean_text(h.f.get("note"), 500)
     back = _safe_back(h.f.get("back", ""))
     sep = "&" if "?" in back else "?"
-    try:
-        days = min(max(int(h.f.get("days") or EXC_DEFAULT_DAYS), 1), EXC_MAX_DAYS)
-    except ValueError:
-        days = EXC_DEFAULT_DAYS
+    days = parse_days(h.f.get("days"))
     user = h.sess["username"]
     with h.server.db.tx() as c:
         x = c.execute("SELECT e.*, d.hostname FROM exceptions e JOIN devices d ON d.id=e.device_id WHERE e.id=?",
@@ -1451,11 +1561,12 @@ def exception_decide(h: Handler, xid):
             return h.redirect(back + sep + urlencode({"err": "요청을 찾을 수 없습니다."}))
         what = f"{x['hostname']} {x['check_id']}"
         if action == "approve" and x["status"] == "pending":
-            until = (date.today() + timedelta(days=days)).isoformat()
+            until = until_for(days)
             c.execute("UPDATE exceptions SET status='approved', decided=?, decided_by=?, decision_note=?, expires=?, "
                       "updated=? WHERE id=?", (now(), user, note, until, now(), x["id"]))
-            msg = f"승인했습니다 ({until}까지)."
-            DB.audit(c, user, "위험 수용 승인", f"{what} ~{until}", h.ip)
+            msg = f"승인했습니다 ({until_label(until)})."
+            changed = "" if x["req_days"] is None or x["req_days"] == days else f" (요청 {days_label(x['req_days'])} → {days_label(days)})"
+            DB.audit(c, user, "위험 수용 승인", f"{what} {until_label(until)}{changed}", h.ip)
         elif action == "reject" and x["status"] == "pending":
             if not note:
                 return h.redirect(back + sep + urlencode({"err": "반려 사유를 메모에 입력하세요."}))
@@ -1479,10 +1590,7 @@ def device_exception_create(h: Handler, did):
     check_id = h.f.get("check_id", "")
     reason = clean_text(h.f.get("reason"), EXC_REASON_MAX)
     back = f"/devices/{int(did)}"
-    try:
-        days = min(max(int(h.f.get("days") or EXC_DEFAULT_DAYS), 1), EXC_MAX_DAYS)
-    except ValueError:
-        days = EXC_DEFAULT_DAYS
+    days = parse_days(h.f.get("days"))
     if len(reason) < EXC_REASON_MIN:
         return h.redirect(back + "?" + urlencode({"err": f"사유를 {EXC_REASON_MIN}자 이상 입력하세요."}))
     user = h.sess["username"]
@@ -1494,15 +1602,15 @@ def device_exception_create(h: Handler, did):
         if c.execute("SELECT 1 FROM exceptions WHERE device_id=? AND check_id=? AND status IN ('pending','approved')",
                      (int(did), check_id)).fetchone():
             return h.redirect(back + "?" + urlencode({"err": "이미 진행 중인 요청이나 위험 수용이 있습니다."}))
-        until = (date.today() + timedelta(days=days)).isoformat()
+        until = until_for(days)
         r = cur[check_id]
         c.execute("INSERT INTO exceptions(device_id,check_id,req_status,req_detail,reason,requester,request_uuid,source,"
                   "status,created,decided,decided_by,expires,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                   (int(did), check_id, r.status, (r.detail or "").splitlines()[0][:300] if r.detail else "", reason,
                    user, secrets.token_hex(16), "admin", "approved", now(), now(), user, until, now()))
-        DB.audit(c, user, "위험 수용 등록", f"{dev['hostname']} {check_id} ~{until}", h.ip)
+        DB.audit(c, user, "위험 수용 등록", f"{dev['hostname']} {check_id} {until_label(until)}", h.ip)
         refresh_device_score(c, int(did))
-    return h.redirect(back + "?" + urlencode({"ok": f"{check_id} 위험 수용을 등록했습니다 ({until}까지)."}))
+    return h.redirect(back + "?" + urlencode({"ok": f"{check_id} 위험 수용을 등록했습니다 ({until_label(until)})."}))
 
 
 def device_delete(h: Handler, did):
@@ -1636,6 +1744,7 @@ ROUTES = [
     ("POST", r"/settings/password", settings_password, "admin"),
     ("POST", r"/settings/updates/upload", settings_update_upload, "admin_raw"),
     ("POST", r"/settings/updates/target", settings_update_target, "admin"),
+    ("POST", r"/settings/updates/note", settings_update_note, "admin"),
 ]
 
 

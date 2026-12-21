@@ -20,6 +20,20 @@ APP_DIR = Path(__file__).resolve().parent
 VERSIONED = APP_DIR.parent.name == "app"
 INSTALL_DIR = APP_DIR.parent.parent if VERSIONED else APP_DIR.parent
 CURRENT_FILE = INSTALL_DIR / "app" / "current"
+
+
+def _version() -> str:
+    if VERSIONED:
+        return APP_DIR.name
+    try:
+        import re
+        m = re.search(r'^VERSION = "([\d.]+)"', (APP_DIR / "agent.py").read_text(encoding="utf-8"), re.M)
+        return m[1] if m else ""
+    except OSError:
+        return ""
+
+
+VERSION = _version()
 APP_NAME = "SecurePC"
 WINDOW_CLASS = "SecurePCTrayWnd"   # 설치/제거 프로그램이 이 이름으로 창을 찾아 종료합니다
 POLL_MS = 30_000
@@ -44,7 +58,7 @@ IDI_SHIELD, IDI_WARNING = 32518, 32515
 ERROR_ALREADY_EXISTS = 183
 SW_SHOWNORMAL = 1
 
-CMD_DASHBOARD, CMD_REPORT, CMD_SCAN, CMD_FOLDER = 1, 2, 3, 4
+CMD_DASHBOARD, CMD_REPORT, CMD_SCAN, CMD_FOLDER, CMD_EXCEPTION = 1, 2, 3, 4, 5
 IMAGE_ICON, LR_LOADFROMFILE, SM_CXSMICON, SM_CYSMICON = 1, 0x10, 49, 50
 ICON_DIR = INSTALL_DIR / "icons"
 
@@ -135,7 +149,9 @@ class Tray:
         self.msg_taskbar = user32.RegisterWindowMessageW("TaskbarCreated")
         self.nid = NOTIFYICONDATAW(cbSize=ctypes.sizeof(NOTIFYICONDATAW), hWnd=self.hwnd, uID=1,
                                    uCallbackMessage=WM_TRAY)
+        self.exc_mtime, self.exc_status, self.req_status = None, None, None
         self._load(first=True)
+        self._load_exceptions(first=True)
         self._add_icon()
         user32.SetTimer(self.hwnd, 1, POLL_MS, None)
 
@@ -167,6 +183,58 @@ class Tray:
             self._notify_new()
         return True
 
+    # ------------------------------------------------------------ 위험 수용
+    def _data_dir(self) -> Path:
+        return self.reports.parent
+
+    def _exceptions(self) -> list:
+        try:
+            d = json.loads((self._data_dir() / "exceptions.json").read_text(encoding="utf-8"))
+            items = d.get("items") if isinstance(d, dict) else None
+            return [x for x in items if isinstance(x, dict)] if isinstance(items, list) else []
+        except (OSError, ValueError):
+            return []
+
+    def _load_exceptions(self, first=False):
+        """승인·반려 결과와 요청 전송 실패를 알림으로 알려 줍니다."""
+        import exreq
+        new = {str(x.get("request_uuid")): x for x in self._exceptions() if x.get("request_uuid")}
+        req = exreq.load_status(self._data_dir())
+        if not first:
+            old = self.exc_status or {}
+            for uuid, x in new.items():
+                prev = old.get(uuid, {}).get("status")
+                if prev == x.get("status") or x.get("status") not in ("approved", "rejected"):
+                    continue
+                if prev is None and uuid not in (self.req_status or {}):
+                    continue   # 이 PC에서 요청하지 않은 건(관리자 등록)은 알리지 않습니다
+                cid = x.get("check_id", "")
+                if x["status"] == "approved":
+                    period = f"{x['until']}까지" if x.get("until") else "영구"
+                    self.balloon("예외 요청 승인", f"{cid} 위험 수용이 승인되었습니다 ({period}).")
+                else:
+                    self.balloon("예외 요청 반려", f"{cid} 요청이 반려되었습니다.\n{x.get('note') or ''}", warn=True)
+            for uuid, r in req.items():
+                if r.get("status") == "error" and (self.req_status or {}).get(uuid, {}).get("status") != "error":
+                    self.balloon("예외 요청을 보내지 못했습니다", f"{r.get('check_id', '')}: {r.get('message', '')}",
+                                 warn=True)
+        self.exc_status, self.req_status = new, req
+
+    def _request_exception(self):
+        import exreq
+        if not (self._data_dir() / "exceptions.json").exists():
+            self.balloon(APP_NAME, "관리 서버에 연결된 PC에서만 예외를 요청할 수 있습니다.", warn=True)
+            return
+        items = exreq.request_items(self.reports, self._exceptions())
+        if not items:
+            self.balloon(APP_NAME, "요청할 수 있는 취약·주의 항목이 없습니다 (이미 요청했거나 승인된 항목 제외).")
+            return
+        try:
+            exreq.launch_form(items, exreq.requests_dir(self._data_dir()))
+        except OSError:
+            _log_error()
+            self.balloon(APP_NAME, "예외 요청 창을 열지 못했습니다.", warn=True)
+
     def _prev_from_history(self):
         """history.json에서 직전 진단 기록 (점수, 취약 항목)."""
         try:
@@ -182,11 +250,13 @@ class Tray:
         return self.state["score"] - p["score"]
 
     def _tip(self) -> str:
+        head = f"{APP_NAME} {VERSION}".strip()
         if not self.state:
-            return f"{APP_NAME}\n아직 진단 결과가 없습니다"
+            return f"{head}\n아직 진단 결과가 없습니다"
         s, c = self.state, self.state["counts"]
-        return (f"{APP_NAME} · {s['score']}점 ({s['grade']})\n"
-                f"취약 {c.get('FAIL', 0)} · 주의 {c.get('WARN', 0)}\n{s['time']}")[:127]
+        acc = f" · 수용 {c.get('ACCEPTED')}" if c.get("ACCEPTED") else ""
+        return (f"{head} · {s['score']}점 ({s['grade']})\n"
+                f"취약 {c.get('FAIL', 0)} · 주의 {c.get('WARN', 0)}{acc}\n{s['time']}")[:127]
 
     # ------------------------------------------------------------ 아이콘
     @staticmethod
@@ -268,6 +338,14 @@ class Tray:
         user32.AppendMenuW(m, MF_STRING, CMD_REPORT, "최근 상세 보고서")
         user32.AppendMenuW(m, MF_STRING, CMD_SCAN, "지금 진단 (관리자 권한)")
         user32.AppendMenuW(m, MF_STRING, CMD_FOLDER, "보고서 폴더 열기")
+        user32.AppendMenuW(m, MF_SEPARATOR, 0, None)
+        exc = self._exceptions()
+        n_acc = sum(1 for x in exc if x.get("status") == "approved")
+        n_wait = sum(1 for x in exc if x.get("status") == "pending")
+        if n_acc or n_wait:
+            user32.AppendMenuW(m, MF_STRING | MF_GRAYED, 0, f"위험 수용 {n_acc}건 · 승인 대기 {n_wait}건")
+        user32.AppendMenuW(m, MF_STRING, CMD_EXCEPTION, "위험 수용(예외) 요청...")
+        user32.AppendMenuW(m, MF_STRING | MF_GRAYED, 0, f"{APP_NAME} {VERSION}")
         user32.SetMenuDefaultItem(m, CMD_DASHBOARD, 0)
         pt = W.POINT()
         user32.GetCursorPos(ctypes.byref(pt))
@@ -301,6 +379,8 @@ class Tray:
                 self.balloon(APP_NAME, "scan.cmd를 찾을 수 없습니다.", warn=True)
         elif cmd == CMD_FOLDER:
             self._open(self.reports, "보고서 폴더가 아직 없습니다.")
+        elif cmd == CMD_EXCEPTION:
+            self._request_exception()
 
     # ------------------------------------------------------------ 메시지
     def _proc(self, hwnd, msg, wparam, lparam):
@@ -321,6 +401,7 @@ class Tray:
                     return 0
                 if self._load():
                     self._update_icon()
+                self._load_exceptions()
                 return 0
             if msg == self.msg_taskbar:      # 탐색기가 다시 시작되면 아이콘을 다시 등록
                 self._add_icon()

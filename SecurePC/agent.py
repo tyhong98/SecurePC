@@ -33,7 +33,7 @@ from collector import Collector, CollectorError
 from report import render, render_dashboard
 import client
 
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 APP_NAME = "SecurePC"
 TASK_PATH = "\\SecurePC\\"
 TASK_NAME = "DailyScan"
@@ -389,6 +389,11 @@ def install_daily(at: str) -> int:
         log.error(f"작업 스케줄러 등록 실패 (관리자 권한 필요): {e}")
         return 1
     harden_data_dir()
+    try:
+        import exreq
+        exreq.ensure_requests_dir(data_dir(), log)
+    except OSError as e:
+        log.warning(f"요청 폴더 준비 실패: {e}")
     cfg = client.load_config(data_dir())
     cfg["schedule"] = at
     try:
@@ -634,8 +639,45 @@ def _run_post_update():
         log.warning(f"업데이트 후 작업 실패: {e}")
 
 
+def _process_exception_requests(cfg: dict):
+    """트레이에서 사용자가 남긴 예외 요청을 서버로 보냅니다 (SYSTEM)."""
+    import exreq
+    dd = data_dir()
+    if exreq.ensure_requests_dir(dd, log) is None:
+        return
+    exreq.process_queue(dd, lambda payload: client.request(cfg, "POST", "/api/v1/exceptions", payload), log)
+
+
+def cmd_request_exception(args) -> int:
+    """관리자 명령으로 예외를 요청합니다: SecurePC request-exception CHECK_ID --reason ... [--days 90|0]"""
+    import exreq
+    cfg = client.load_config(data_dir())
+    if not client.registered(cfg):
+        print("관리 서버에 등록되어 있지 않습니다.")
+        return 1
+    try:
+        payload = exreq.validate({"request_uuid": (u := os.urandom(16).hex()), "check_id": args.check_id.upper(),
+                                  "reason": args.reason, "days": args.days}, u)
+    except ValueError as e:
+        print(e)
+        return 2
+    payload["requester"] = f"{os.environ.get('USERDOMAIN', '')}\\{os.environ.get('USERNAME', '')} (관리자 명령)"
+    try:
+        res = client.request(cfg, "POST", "/api/v1/exceptions", payload)
+    except client.ServerError as e:
+        print(f"요청 실패: {e}")
+        return 1
+    print(f"{payload['check_id']} 예외 요청을 보냈습니다 (요청 번호 {res.get('id')}). 관리자 페이지에서 승인을 기다립니다.")
+    return 0
+
+
 def cmd_post_update(args) -> int:
     """업데이트 직후 새 코드로 한 번 실행됩니다. 버전별 마이그레이션은 여기에 추가합니다."""
+    try:
+        import exreq
+        exreq.ensure_requests_dir(data_dir(), log)   # 0.6.1: 트레이 예외 요청 폴더
+    except OSError as e:
+        log.warning(f"요청 폴더 준비 실패: {e}")
     if os.name == "nt":
         # 이 PC에 관리 서버가 있으면 새 코드로 다시 시작합니다
         _run_ps("if (Get-ScheduledTask -TaskPath '\\SecurePC\\' -TaskName 'Server' -ErrorAction SilentlyContinue) {"
@@ -648,7 +690,7 @@ def cmd_post_update(args) -> int:
 def cmd_selftest(args) -> int:
     """업데이트 전환 전 검사: 모든 모듈을 불러오고 점수 계산을 해 봅니다."""
     import importlib
-    for mod in ("checks", "collector", "report", "client", "updater", "server"):
+    for mod in ("checks", "collector", "report", "client", "updater", "server", "exreq"):
         importlib.import_module(mod)
     from checks import Result
     r = [Result("T-1", "t", "t", "high", FAIL, "d", "f")]
@@ -695,6 +737,7 @@ def cmd_poll(args) -> int:
         return 0
     try:
         cfg = dict(cfg, agent_version=VERSION)
+        _process_exception_requests(cfg)
         done = client.poll(data_dir(), cfg, _scan_subprocess, install_daily, on_response=_on_poll_response)
         _update_status_report(cfg)   # 서버와 통신에 성공했으므로 새 버전을 확정합니다
         offer = _POLL_STATE.pop("update", None)
@@ -744,6 +787,10 @@ def build_parser():
     p = sub.add_parser("selftest", help=argparse.SUPPRESS)
     p.add_argument("--expect")
     sub.add_parser("post-update", help=argparse.SUPPRESS)
+    p = sub.add_parser("request-exception", help="위험 수용(예외) 요청 (관리자)")
+    p.add_argument("check_id", help="진단 항목 (예: ACC-01)")
+    p.add_argument("--reason", required=True, help="사유 (10자 이상)")
+    p.add_argument("--days", type=int, default=90, help="기간(일). 0 = 영구 (기본 90)")
     scan_opts(ap)  # 명령 없이 옵션만 주면 scan
     return ap
 
@@ -761,7 +808,7 @@ def main(argv=None) -> int:
         return {"scan": cmd_scan, "install": cmd_install, "uninstall": cmd_uninstall,
                 "status": cmd_status, "register": cmd_register, "poll": cmd_poll,
                 "unregister": cmd_unregister, "selftest": cmd_selftest,
-                "post-update": cmd_post_update}[command](args)
+                "post-update": cmd_post_update, "request-exception": cmd_request_exception}[command](args)
     except Exception:
         log.exception("예기치 않은 오류")
         return 1

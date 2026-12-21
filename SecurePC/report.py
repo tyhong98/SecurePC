@@ -114,7 +114,7 @@ def _accept_html(res) -> str:
     a = res.accepted or {}
     note = f"\n메모: {a['note']}" if a.get("note") else ""
     return (f'<h4>위험 수용</h4><div class="accept">원래 결과: {_e(LABEL[res.status])} · 승인: {_e(a.get("by"))}'
-            f' · 만료: {_e(a.get("until") or "-")}{_e(note)}\n'
+            f' · 만료: {_e(a.get("until") or "영구")}{_e(note)}\n'
             f'관리자가 위험을 수용하기로 승인해 점수 계산에서 제외했습니다. 만료되면 다시 반영됩니다.</div>')
 
 
@@ -328,7 +328,7 @@ def render_dashboard(history: list[dict], results, summary: dict, meta: dict) ->
             a = r.accepted or {}
             acc_rows += (f'<tr><td><span class="badge b-ACCEPTED">위험 수용</span></td><td class="id">{_e(r.id)}</td>'
                          f'<td><b>{_e(r.title)}</b><div class="sub">원래 결과 {_e(LABEL[r.status])} · 승인 {_e(a.get("by"))}'
-                         f' · 만료 {_e(a.get("until") or "-")}</div></td><td>{SEVERITY_LABEL[r.severity]}</td></tr>')
+                         f' · 만료 {_e(a.get("until") or "영구")}</div></td><td>{SEVERITY_LABEL[r.severity]}</td></tr>')
             continue
         issues += (f'<tr><td><span class="badge b-{r.status}">{STATUS_LABEL[r.status]}</span></td>'
                    f'<td class="id">{_e(r.id)}</td><td><b>{_e(r.title)}</b><div class="sub">'

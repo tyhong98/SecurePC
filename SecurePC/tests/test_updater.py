@@ -277,7 +277,11 @@ class ServerUpdateTest(unittest.TestCase):
         self.assertNotIn("update", self.poll())            # 배포 대상을 정하기 전에는 제안하지 않음
 
         self.b.post("/settings/updates/target", {"target": "0.6.1", "group": "시험"})
-        self.assertNotIn("update", self.poll())            # 다른 그룹
+        self.assertIn("update", self.poll())               # 서버 PC(같은 PC 접속)는 그룹과 관계없이 포함
+        with self.srv.db.tx() as c:
+            dev = dict(c.execute("SELECT * FROM devices WHERE id=?", (self.cfg["device_id"],)).fetchone())
+            self.assertIsNone(server.update_offer(c, dev, self.srv.db, server_pc=False))   # 다른 그룹의 일반 PC
+            self.assertIsNotNone(server.update_offer(c, dict(dev, grp="시험"), self.srv.db))
         self.b.post("/settings/updates/target", {"target": "0.6.1", "group": ""})
         offer = self.poll()["update"]
         self.assertEqual(offer["version"], "0.6.1")
