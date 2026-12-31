@@ -452,6 +452,9 @@ code.tok{background:#f1f5f9;border:1px solid var(--line);border-radius:6px;paddi
 
 APP_JS = """
 document.addEventListener('submit',ev=>{const f=ev.target,m=f.dataset.confirm;if(m&&!confirm(m)){ev.preventDefault();return;}
+const ts=f.dataset.confirmSelect;if(ts){const sel=f.querySelector('select[name='+ts+']'),g=f.querySelector('select[name=group]');
+const msg=sel.value?(sel.value+' 버전을 '+(g&&g.value?'그룹 '+g.value+'(과 서버 PC)':'모든 단말')+'에 배포할까요?'):'자동 업데이트 배포를 중지할까요?';
+if(!confirm(msg)){ev.preventDefault();return;}}
 if(f.dataset.upload){ev.preventDefault();const file=f.querySelector('input[type=file]').files[0],o=f.querySelector('.upmsg');
 if(!file)return;o.textContent='올리는 중...';fetch(f.dataset.upload,{method:'POST',credentials:'same-origin',
 headers:{'Content-Type':'application/octet-stream','X-CSRF-Token':f.dataset.csrf},body:file})
@@ -988,8 +991,10 @@ def updates_section(h: Handler) -> str:
     hrow = "".join(f'<tr><td>{e(short_ts(r["time"]))}</td><td>{e(r["action"])}</td><td>{e(r["version"] or "-")}</td>'
                    f'<td>{e(r["grp"] or "-")}</td><td>{e(r["note"] or "")}</td><td>{e(r["actor"])}</td></tr>'
                    for r in hist)
-    vopts = '<option value="">배포 안 함</option>' + "".join(
-        f'<option value="{e(p["version"])}" {"selected" if p["version"] == target else ""}>{e(p["version"])}</option>'
+    # 배포 중인 버전이 없으면 가장 최신 패키지를 미리 선택합니다 ('배포 안 함'으로 잘못 적용하는 일 방지)
+    pick = target or (pkgs[0]["version"] if pkgs else "")
+    vopts = f'<option value="" {"selected" if not pick else ""}>배포 중지</option>' + "".join(
+        f'<option value="{e(p["version"])}" {"selected" if p["version"] == pick else ""}>{e(p["version"])} 배포</option>'
         for p in pkgs)
     gopts = '<option value="">모든 단말</option>' + "".join(
         f'<option value="{e(g)}" {"selected" if g == group else ""}>그룹: {e(g)}</option>' for g in groups)
@@ -1004,7 +1009,7 @@ def updates_section(h: Handler) -> str:
 <div class="scroll"><table class="list"><thead><tr><th>버전</th><th>배포 시점</th><th>설치 완료</th><th>빌드</th><th>변경 내용</th><th>크기</th></tr></thead><tbody>{prow}</tbody></table></div>
 <form class="inline upload" data-upload="/settings/updates/upload" data-csrf="{e(h.sess["csrf"])}">
 <input type="file" accept=".zip" required> <button class="btn ghost">패키지 올리기</button> <span class="upmsg sub"></span></form>
-<form class="inline" method="post" action="/settings/updates/target" data-confirm="선택한 단말에 자동 업데이트를 배포할까요?">{cs}
+<form class="inline" method="post" action="/settings/updates/target" data-confirm-select="target">{cs}
 <select name="target">{vopts}</select> <select name="group">{gopts}</select>
 <input name="note" maxlength="300" placeholder="배포 메모 (선택)" style="min-width:220px"> <button class="btn">적용</button></form>
 <p class="note">처음에는 시험용 그룹 하나에 먼저 배포해 확인한 뒤 모든 단말로 넓히세요.

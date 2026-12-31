@@ -275,6 +275,8 @@ class ServerUpdateTest(unittest.TestCase):
         code, j = self.upload(pkg)
         self.assertEqual(code, 200, j)
         self.assertNotIn("update", self.poll())            # 배포 대상을 정하기 전에는 제안하지 않음
+        _, body, _ = self.b.get("/settings")
+        self.assertIn('<option value="0.6.1" selected>0.6.1 배포</option>', body)   # 최신 패키지 미리 선택
 
         self.b.post("/settings/updates/target", {"target": "0.6.1", "group": "시험"})
         self.assertIn("update", self.poll())               # 서버 PC(같은 PC 접속)는 그룹과 관계없이 포함
