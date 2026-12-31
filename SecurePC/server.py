@@ -557,6 +557,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def form(self) -> dict:
         data = parse_qs(self.body().decode("utf-8", "replace"), keep_blank_values=True)
+        self._form_list = data          # 같은 이름이 여러 개인 값 (체크박스 목록)
         return {k: v[0] for k, v in data.items()}
 
     def json_body(self) -> dict:
@@ -646,6 +647,7 @@ class Handler(BaseHTTPRequestHandler):
                         return fn(self, *mt.groups())
                     if method == "POST":
                         f = self.form()
+                        self.form_list = getattr(self, "_form_list", {})
                         if not (hmac.compare_digest(f.get("_csrf", ""), sess["csrf"]) and self.check_origin()):
                             return self.html("요청을 확인할 수 없습니다 (CSRF)", 403)
                         self.f = f
@@ -899,6 +901,26 @@ def update_history_add(c, actor, action, version="", grp="", note=""):
               (now(), actor, action, version, grp, clean_text(note, 300)))
 
 
+def settings_update_history_delete(h: Handler):
+    """배포 이력 삭제. 관리자 비밀번호를 다시 확인하고, 삭제 사실은 감사 로그에 남깁니다."""
+    ids = [int(x) for x in h.form_list.get("ids", []) if str(x).isdigit()][:500]
+    user = h.sess["username"]
+    back = "/settings?"
+    with h.server.db.tx() as c:
+        row = c.execute("SELECT pw FROM admins WHERE username=?", (user,)).fetchone()
+        if not row or not verify_password(h.f.get("password", ""), row["pw"]):
+            DB.audit(c, user, "배포 이력 삭제 실패", "비밀번호 불일치", h.ip)
+            return h.redirect(back + urlencode({"err": "관리자 비밀번호가 올바르지 않아 삭제하지 않았습니다."}) + "#updates")
+        if not ids:
+            return h.redirect(back + urlencode({"err": "삭제할 이력을 선택하세요."}) + "#updates")
+        q = ",".join("?" * len(ids))
+        gone = c.execute(f"SELECT time, action, version FROM update_history WHERE id IN ({q})", ids).fetchall()
+        c.execute(f"DELETE FROM update_history WHERE id IN ({q})", ids)
+        DB.audit(c, user, "배포 이력 삭제", f"{len(gone)}건: " + ", ".join(
+            f"{short_ts(g['time'])} {g['action']} {g['version']}" for g in gone)[:450], h.ip)
+    return h.redirect(back + urlencode({"ok": f"배포 이력 {len(gone)}건을 삭제했습니다."}) + "#updates")
+
+
 def settings_update_note(h: Handler):
     """버전별 변경 내용 메모 (패키지 안의 notes와 달리 나중에 고칠 수 있습니다)."""
     version = h.f.get("version", "")
@@ -934,6 +956,18 @@ def settings_update_upload(h: Handler):
     return h.json({"ok": True, "message": f"{manifest['version']} 패키지를 등록했습니다."})
 
 
+def sync_local_now():
+    """서버 PC의 동기화 작업을 바로 실행해, 배포·승인을 기다리지 않고 받아 가게 합니다."""
+    if os.name != "nt":
+        return
+    try:
+        subprocess.Popen(["schtasks", "/Run", "/TN", "\\SecurePC\\ServerSync"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except OSError:
+        pass
+
+
 def settings_update_target(h: Handler):
     import updater
     target = h.f.get("target", "").strip()
@@ -942,16 +976,18 @@ def settings_update_target(h: Handler):
     if target and not package_for(h.server.db, target):
         return h.redirect("/settings?" + urlencode({"err": "해당 버전의 패키지가 없습니다."}) + "#updates")
     with h.server.db.tx() as c:
+        prev = DB.setting(c, "update_target", "")
         DB.set_setting(c, "update_target", target)
         DB.set_setting(c, "update_group", group if target else "")
-        prev = DB.setting(c, "update_target", "")
         DB.audit(c, h.sess["username"], "자동 업데이트 배포 설정",
                  f"{target or '중지'}{' / 그룹 ' + group if target and group else ''}", h.ip)
         if target:
             update_history_add(c, h.sess["username"], "배포", target, group or "모든 단말", memo)
         else:
             update_history_add(c, h.sess["username"], "배포 중지", prev, "", memo)
-    msg = f"{target} 배포를 시작했습니다. 단말은 다음 서버 통신(최대 5분) 때 업데이트합니다." if target else "배포를 중지했습니다."
+    sync_local_now()
+    msg = (f"{target} 배포를 시작했습니다. 서버 PC는 바로, 다른 단말은 다음 동기화(1분 이내) 때 업데이트합니다. "
+           "단말 트레이의 '지금 정책 가져오기'로 즉시 받을 수도 있습니다.") if target else "배포를 중지했습니다."
     return h.redirect("/settings?" + urlencode({"ok": msg}) + "#updates")
 
 
@@ -988,7 +1024,8 @@ def updates_section(h: Handler) -> str:
                    f'<td>{p["size"] // 1024} KB<div class="sub"><code>{e(p["sha256"][:12])}</code></div></td></tr>'
                    for p in pkgs) \
         or '<tr><td colspan="6" class="sub">등록된 패키지가 없습니다.</td></tr>'
-    hrow = "".join(f'<tr><td>{e(short_ts(r["time"]))}</td><td>{e(r["action"])}</td><td>{e(r["version"] or "-")}</td>'
+    hrow = "".join(f'<tr><td><input type="checkbox" name="ids" value="{r["id"]}" form="hist-del" aria-label="선택"></td>'
+                   f'<td>{e(short_ts(r["time"]))}</td><td>{e(r["action"])}</td><td>{e(r["version"] or "-")}</td>'
                    f'<td>{e(r["grp"] or "-")}</td><td>{e(r["note"] or "")}</td><td>{e(r["actor"])}</td></tr>'
                    for r in hist)
     # 배포 중인 버전이 없으면 가장 최신 패키지를 미리 선택합니다 ('배포 안 함'으로 잘못 적용하는 일 방지)
@@ -1005,7 +1042,7 @@ def updates_section(h: Handler) -> str:
     state = (f'<b>{e(target)}</b> 배포 중 ({e("그룹 " + group) if group else "모든 단말"})' if target else "배포 중지")
     return f"""<section class="card" id="updates"><h2>자동 업데이트</h2>
 <p>현재 상태: {state} · 단말 버전: {vstat}</p>
-<p class="note">서명된 업데이트 패키지(SecurePC-Update-버전.zip)만 등록할 수 있습니다. 단말은 5분마다 서버와 통신할 때 새 버전을 받아 검증한 뒤 설치하고, 새 버전이 실행되지 않으면 이전 버전으로 되돌립니다.</p>
+<p class="note">서명된 업데이트 패키지(SecurePC-Update-버전.zip)만 등록할 수 있습니다. 단말은 1분마다 서버와 통신할 때 새 버전을 받아 검증한 뒤 설치하고, 새 버전이 실행되지 않으면 이전 버전으로 되돌립니다.</p>
 <div class="scroll"><table class="list"><thead><tr><th>버전</th><th>배포 시점</th><th>설치 완료</th><th>빌드</th><th>변경 내용</th><th>크기</th></tr></thead><tbody>{prow}</tbody></table></div>
 <form class="inline upload" data-upload="/settings/updates/upload" data-csrf="{e(h.sess["csrf"])}">
 <input type="file" accept=".zip" required> <button class="btn ghost">패키지 올리기</button> <span class="upmsg sub"></span></form>
@@ -1016,8 +1053,12 @@ def updates_section(h: Handler) -> str:
 <b>서버 PC는 그룹과 관계없이 항상 포함</b>되어, 관리 서버(관리자 페이지)도 함께 새 버전으로 바뀝니다.</p>
 {f'<h3>실패·롤백 단말</h3><div class="scroll"><table class="list"><thead><tr><th>단말</th><th>버전</th><th>결과</th><th>내용</th><th>시각</th></tr></thead><tbody>{frow}</tbody></table></div>' if frow else ""}
 <h3>배포 이력</h3>
-<div class="scroll"><table class="list"><thead><tr><th>시점</th><th>작업</th><th>버전</th><th>대상</th><th>메모</th><th>관리자</th></tr></thead>
-<tbody>{hrow or '<tr><td colspan="6" class="sub">아직 이력이 없습니다.</td></tr>'}</tbody></table></div>
+<p class="note">"적용"을 누를 때 배포 메모와 함께 자동으로 기록됩니다.</p>
+<div class="scroll"><table class="list"><thead><tr><th></th><th>시점</th><th>작업</th><th>버전</th><th>대상</th><th>메모</th><th>관리자</th></tr></thead>
+<tbody>{hrow or '<tr><td colspan="7" class="sub">아직 이력이 없습니다.</td></tr>'}</tbody></table></div>
+{f'''<form id="hist-del" class="inline" method="post" action="/settings/updates/history/delete" data-confirm="선택한 배포 이력을 삭제할까요? 되돌릴 수 없습니다 (감사 로그에는 삭제 기록이 남습니다).">{cs}
+<input name="password" type="password" required autocomplete="current-password" placeholder="관리자 비밀번호 확인">
+<button class="btn ghost">선택한 이력 삭제</button></form>''' if hist else ""}
 </section>"""
 
 
@@ -1329,7 +1370,7 @@ def scan_all(h: Handler):
         for i in ids:
             queue_command(c, i, "scan_now", {}, h.sess["username"])
         DB.audit(c, h.sess["username"], "전체 진단 요청", f"{len(ids)}대", h.ip)
-    return h.redirect("/devices?" + urlencode({"ok": f"{len(ids)}대에 진단을 요청했습니다. 에이전트가 5분 안에 가져갑니다."}))
+    return h.redirect("/devices?" + urlencode({"ok": f"{len(ids)}대에 진단을 요청했습니다. 에이전트가 1분 안에 가져갑니다."}))
 
 
 def queue_command(c, device_id, ctype, args, user):
@@ -1421,7 +1462,7 @@ def device_page(h: Handler, did):
     body = f"""<header><div><h1>{e(d['hostname'])}</h1><div class="sub"><a href="/devices">단말 목록</a> · 단말 ID {d['id']}</div></div>
 <div style="text-align:right"><div class="score {grade_cls(d['grade'])}" style="font-size:44px;line-height:1">{d['score'] if d['score'] is not None else '-'}</div>
 <div class="sub">등급 {e(d['grade']) or '-'} · 취약 {d['fail'] or 0} · 주의 {d['warn'] or 0}</div></div></header>
-<section class="card"><h2>관리</h2>{actions}<p class="note">명령은 에이전트가 5분마다 확인해 실행합니다. 결과는 아래 '원격 명령'에 표시됩니다.</p></section>
+<section class="card"><h2>관리</h2>{actions}<p class="note">명령은 에이전트가 1분마다 확인해 실행합니다. 결과는 아래 '원격 명령'에 표시됩니다.</p></section>
 <div class="cols"><section class="card"><h2>단말 정보</h2><dl class="info" style="grid-template-columns:1fr">{info_html}</dl></section>
 <section class="card"><h2>점수 추이</h2>{trend}</section></div>
 <section class="card"><h2>조치가 필요한 항목 <span class="sub">(최근 진단 기준)</span></h2><table class="list"><tbody>{issues}</tbody></table></section>
@@ -1750,6 +1791,7 @@ ROUTES = [
     ("POST", r"/settings/updates/upload", settings_update_upload, "admin_raw"),
     ("POST", r"/settings/updates/target", settings_update_target, "admin"),
     ("POST", r"/settings/updates/note", settings_update_note, "admin"),
+    ("POST", r"/settings/updates/history/delete", settings_update_history_delete, "admin"),
 ]
 
 

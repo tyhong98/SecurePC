@@ -6,7 +6,7 @@
   uninstall   작업 스케줄러 등록을 해제합니다
   status      자동 진단 등록 상태와 마지막 실행 결과를 보여 줍니다
   register    관리 서버에 이 PC를 등록합니다 (관리자)
-  poll        관리 서버로 결과를 보내고 원격 명령을 확인합니다 (5분마다 자동 실행)
+  poll        관리 서버로 결과를 보내고 원격 명령을 확인합니다 (1분마다 자동 실행)
   unregister  관리 서버 연결을 해제합니다
 """
 from __future__ import annotations
@@ -347,7 +347,7 @@ def upload_after_scan(json_path: Path, quiet=False):
         client.upload_file(data_dir(), cfg, json_path)
         msg = f"관리 서버로 결과를 보냈습니다: {cfg['server']}"
     except (client.ServerError, OSError, ValueError) as e:
-        msg = f"※ 관리 서버 전송 실패 (5분 안에 다시 시도합니다): {e}"
+        msg = f"※ 관리 서버 전송 실패 (1분 안에 다시 시도합니다): {e}"
     log.info(msg) if not quiet else log.debug(msg)
 
 
@@ -488,6 +488,9 @@ def config_unreadable() -> bool:
 
 
 # ===================================================================== 관리 서버
+POLL_MINUTES = 1          # 0.6.2: 5분 → 1분 (정책·업데이트를 더 빨리 받음)
+
+
 def install_poll_task() -> int:
     python = Path(sys.executable)
     pyw = python.with_name("pythonw.exe")
@@ -497,14 +500,14 @@ def install_poll_task() -> int:
         f"$a=New-ScheduledTaskAction -Execute {_ps_quote(exe)} -Argument {_ps_quote(arguments)} "
         f"-WorkingDirectory {_ps_quote(ENTRY_DIR)};"
         "$t1=New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) "
-        "-RepetitionInterval (New-TimeSpan -Minutes 5);"
+        f"-RepetitionInterval (New-TimeSpan -Minutes {POLL_MINUTES});"
         "$t2=New-ScheduledTaskTrigger -AtStartup; $t2.Delay='PT2M';"
         "$s=New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries "
         "-DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 1) -MultipleInstances IgnoreNew;"
         "$p=New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest;"
         f"Register-ScheduledTask -TaskPath {_ps_quote(TASK_PATH)} -TaskName {_ps_quote(POLL_TASK)} "
         "-Action $a -Trigger @($t1,$t2) -Settings $s -Principal $p "
-        "-Description 'SecurePC 관리 서버 동기화 (5분마다)' -Force | Out-Null"
+        f"-Description 'SecurePC 관리 서버 동기화 ({POLL_MINUTES}분마다)' -Force | Out-Null"
     )
     try:
         _run_ps(script)
@@ -529,7 +532,7 @@ def allow_user_sync():
     try:
         _run_ps(script)
     except CollectorError as e:
-        log.warning(f"사용자 동기화 권한 설정 실패 (5분 주기 동기화는 계속 동작): {e}")
+        log.warning(f"사용자 동기화 권한 설정 실패 (1분 주기 동기화는 계속 동작): {e}")
 
 
 def mark_synced(dd: Path):
@@ -583,7 +586,7 @@ def cmd_register(args) -> int:
     log.info(f"관리 서버에 등록했습니다: {cfg['server']} (단말 ID {cfg['device_id']}"
              f"{', 승인 대기' if cfg.get('status') == 'pending' else ''})")
     if os.name == "nt" and install_poll_task() == 0:
-        log.info("5분마다 서버와 동기화합니다 (원격 명령 확인, 결과 재전송).")
+        log.info("1분마다 서버와 동기화합니다 (원격 명령 확인, 결과 재전송).")
     try:
         n = client.sync(data_dir(), cfg)
         if n:
@@ -706,7 +709,10 @@ def cmd_post_update(args) -> int:
         exreq.ensure_requests_dir(data_dir(), log)   # 0.6.1: 트레이 예외 요청 폴더
     except OSError as e:
         log.warning(f"요청 폴더 준비 실패: {e}")
-    allow_user_sync()                                # 0.6.2: 트레이 '지금 정책 가져오기'
+    if os.name == "nt" and client.load_config(data_dir()).get("server"):
+        install_poll_task()                          # 0.6.2: 동기화 간격 1분 + 사용자 실행 권한
+    else:
+        allow_user_sync()                            # 0.6.2: 트레이 '지금 정책 가져오기'
     if os.name == "nt":
         # 이 PC에 관리 서버가 있으면 새 코드로 다시 시작합니다
         _run_ps("if (Get-ScheduledTask -TaskPath '\\SecurePC\\' -TaskName 'Server' -ErrorAction SilentlyContinue) {"

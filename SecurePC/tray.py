@@ -245,7 +245,7 @@ class Tray:
         except (OSError, subprocess.SubprocessError):
             ok = False
         if not ok:
-            self.balloon(APP_NAME, "지금 바로 가져오지 못했습니다. 5분 안에 자동으로 가져옵니다.", warn=True)
+            self.balloon(APP_NAME, "지금 바로 가져오지 못했습니다. 1분 안에 자동으로 가져옵니다.", warn=True)
             return
         self.sync_requested = (time.time(), self._last_sync())
         self.balloon(APP_NAME, "관리 서버에서 최신 정책을 가져오는 중입니다...")

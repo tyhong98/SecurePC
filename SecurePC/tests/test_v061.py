@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.request
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -188,6 +189,20 @@ class PeriodAndHistoryTest(unittest.TestCase):
         self.assertIn("변경 내용 수정", body)
         self.assertRegex(body, r"<td>\d\d-\d\d-\d\d \d\d:\d\d</td><td>배포</td><td>0\.6\.1</td>")
         self.assertEqual(server.short_ts("2026-12-21 14:05:33"), "26-12-21 14:05")
+        ids = re.findall(r'name="ids" value="(\d+)"', body)
+        self.assertTrue(ids)
+        # 비밀번호가 틀리면 지우지 않음
+        self.b.post("/settings/updates/history/delete", {"ids": ids[0], "password": "wrong-password"})
+        _, body2, _ = self.b.get("/settings")
+        self.assertIn(f'name="ids" value="{ids[0]}"', body2)
+        self.assertIn("배포 이력 삭제 실패", body2)
+        import urllib.parse
+        data = urllib.parse.urlencode([("ids", i) for i in ids] + [("password", "correct-horse-1"),
+                                                                    ("_csrf", self.b.csrf)]).encode()
+        self.b.op.open(urllib.request.Request(self.base + "/settings/updates/history/delete", data=data), timeout=10)
+        _, body3, _ = self.b.get("/settings")
+        self.assertNotIn('name="ids"', body3)
+        self.assertIn(f"배포 이력 삭제</td><td>{len(ids)}건:", body3)   # 감사 로그에 남음
 
 
 class SyncNowTest(unittest.TestCase):

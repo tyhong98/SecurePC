@@ -4,7 +4,7 @@
   1. 트레이가 입력 창(PowerShell WinForms)을 띄우고, 사용자가 항목·기간·사유를 입력합니다.
   2. 입력 창은 요청을 ProgramData\\SecurePC\\requests\\<uuid>.json 에 씁니다.
      이 폴더는 일반 사용자가 파일을 "만들기"만 할 수 있습니다 (목록 보기·하위 폴더 만들기 불가).
-  3. 5분마다 실행되는 서버 동기화(SYSTEM)가 요청을 검사해 서버로 보내고 파일을 지웁니다.
+  3. 1분마다 실행되는 서버 동기화(SYSTEM)가 요청을 검사해 서버로 보내고 파일을 지웁니다.
      요청자는 파일 소유자(Windows 계정)로 기록하므로 다른 사람 이름으로 요청할 수 없습니다.
   4. 결과는 request_status.json(누구나 읽기)에 남기고, 승인·반려는 exceptions.json으로 내려옵니다.
 """
@@ -323,7 +323,7 @@ $tb.MaxLength = [int]$cfg.max
 $tb.Location = New-Object System.Drawing.Point(16, 152)
 $tb.Size = New-Object System.Drawing.Size(528, 150)
 $f.Controls.Add($tb)
-Add-Label '관리자가 승인하면 이 항목은 기간 동안 보안 점수 계산에서 빠집니다. 요청은 다음 서버 통신 때(최대 5분) 관리자에게 전달되고, 결과는 트레이 알림으로 알려 드립니다.' 310 40
+Add-Label '관리자가 승인하면 이 항목은 기간 동안 보안 점수 계산에서 빠집니다. 요청은 다음 서버 통신 때(1분 이내) 관리자에게 전달되고, 결과는 트레이 알림으로 알려 드립니다.' 310 40
 $ok = New-Object System.Windows.Forms.Button
 $ok.Text = '요청 보내기'
 $ok.Location = New-Object System.Drawing.Point(344, 356)
