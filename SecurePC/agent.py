@@ -33,7 +33,7 @@ from collector import Collector, CollectorError
 from report import render, render_dashboard
 import client
 
-VERSION = "0.6.2"
+VERSION = "0.6.3"
 APP_NAME = "SecurePC"
 TASK_PATH = "\\SecurePC\\"
 TASK_NAME = "DailyScan"

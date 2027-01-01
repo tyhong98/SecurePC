@@ -50,7 +50,7 @@ from checks import (ACCEPTED, CHECKS, ERROR, FAIL, NA, PASS, SEVERITY_LABEL, STA
                     apply_exceptions, effective_status, summarize)
 from report import CSS as REPORT_CSS, render as render_report  # noqa: E402
 
-VERSION = "0.6.2"
+VERSION = "0.6.3"
 APP_NAME = "SecurePC"
 DEFAULT_PORT = 8470
 SESSION_HOURS = 8
@@ -389,7 +389,8 @@ def device_exception_state(c, device_id) -> list[dict]:
     return [{"id": r["id"], "check_id": r["check_id"], "status": r["status"], "until": r["expires"],
              "by": r["decided_by"], "note": r["decision_note"], "req_status": r["req_status"],
              "request_uuid": r["request_uuid"], "reason": r["reason"], "updated": r["updated"],
-             "req_days": r["req_days"]} for r in rows]
+             "req_days": r["req_days"], "created": r["created"], "decided": r["decided"],
+             "source": r["source"]} for r in rows]
 
 
 def pending_exception_count(c) -> int:
@@ -447,6 +448,12 @@ button.btn.danger{background:var(--fail);border-color:var(--fail)}
 .login input{width:100%}.login button{width:100%;margin-top:18px}
 code.tok{background:#f1f5f9;border:1px solid var(--line);border-radius:6px;padding:4px 8px;word-break:break-all}
 .cmd-queued,.cmd-sent{color:var(--warn)}.cmd-done{color:var(--pass)}.cmd-failed{color:var(--fail)}
+.nbadge[hidden]{display:none}
+.toasts{position:fixed;top:64px;right:16px;z-index:1000;display:flex;flex-direction:column;gap:8px}
+.toast{background:#0f172a;color:#fff;border-radius:10px;padding:12px 14px;box-shadow:0 8px 24px rgba(15,23,42,.25);
+ max-width:360px;font-size:14px;display:flex;gap:10px;align-items:flex-start}
+.toast a{color:#93c5fd}.toast b{display:block;margin-bottom:2px}
+.toast button{background:none;border:0;color:#cbd5e1;font-size:16px;cursor:pointer;padding:0 0 0 4px}
 @media(max-width:900px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.cols{grid-template-columns:1fr}}
 """
 
@@ -460,6 +467,35 @@ if(!file)return;o.textContent='올리는 중...';fetch(f.dataset.upload,{method:
 headers:{'Content-Type':'application/octet-stream','X-CSRF-Token':f.dataset.csrf},body:file})
 .then(r=>r.json()).then(j=>{o.textContent=j.message||'';if(j.ok)setTimeout(()=>location.reload(),800);})
 .catch(()=>{o.textContent='올리지 못했습니다';});}});
+(function(){const badge=document.getElementById('exc-badge');if(!badge)return;
+const KEY='spc.lastExcId';let box=null,stopped=false,timer=null;
+const getSeen=()=>{try{return parseInt(localStorage.getItem(KEY)||'',10);}catch(_){return NaN;}};
+const setSeen=v=>{try{localStorage.setItem(KEY,String(v));}catch(_){}};
+function toast(title,text){if(!box){box=document.createElement('div');box.className='toasts';document.body.appendChild(box);}
+const t=document.createElement('div');t.className='toast';const m=document.createElement('div');
+const b=document.createElement('b');b.textContent=title;const s=document.createElement('span');s.textContent=text;
+const a=document.createElement('a');a.href='/exceptions?tab=pending';a.textContent=' 확인하기';
+m.appendChild(b);m.appendChild(s);m.appendChild(a);const x=document.createElement('button');x.type='button';
+x.textContent='×';x.setAttribute('aria-label','닫기');x.addEventListener('click',()=>t.remove());
+t.appendChild(m);t.appendChild(x);box.appendChild(t);setTimeout(()=>t.remove(),15000);
+try{if(document.visibilityState!=='visible'&&window.Notification&&Notification.permission==='granted')
+new Notification('SecurePC · '+title,{body:text});}catch(_){}}
+function check(){if(stopped)return;const seen=getSeen();
+fetch('/api/admin/pending-summary'+(isNaN(seen)?'':'?since='+seen),{credentials:'same-origin',
+headers:{'Accept':'application/json'},cache:'no-store'})
+.then(r=>{if(r.status===401){stopped=true;throw 0;}return r.json();}).then(j=>{
+badge.textContent=j.count?String(j.count):'';badge.hidden=!j.count;
+const cur=getSeen(),items=(j.items||[]).filter(i=>isNaN(cur)||i.id>cur);
+if(items.length>3)toast('새 위험 수용 요청 '+items.length+'건','승인을 기다리는 요청이 '+j.count+'건 있습니다.');
+else items.reverse().forEach(i=>toast('새 위험 수용 요청',i.pc+' · '+i.check_id+' '+(i.title||'')));
+const lid=j.latest_id==null?0:j.latest_id;if(isNaN(cur)||lid>cur)setSeen(lid);schedule(20000);})
+.catch(()=>schedule(60000));}
+function schedule(ms){clearTimeout(timer);if(!stopped)timer=setTimeout(()=>{
+if(document.visibilityState==='visible')check();else schedule(ms);},ms);}
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')check();});
+document.addEventListener('click',ev=>{const n=ev.target.closest&&ev.target.closest('[data-notify]');
+if(n&&window.Notification)Notification.requestPermission().then(p=>{n.textContent=p==='granted'?'브라우저 알림 켜짐':'브라우저 알림이 허용되지 않았습니다';});});
+check();})();
 """
 
 
@@ -504,6 +540,8 @@ class Handler(BaseHTTPRequestHandler):
 
     # ------------------------------------------------------------ 공통 응답
     def log_message(self, fmt, *args):
+        if "/api/admin/pending-summary" in (getattr(self, "path", "") or ""):
+            return   # 20초마다 오는 알림 확인은 접속 로그에 남기지 않습니다
         if not getattr(self.server, "quiet", False):
             sys.stderr.write(f"{now()} {self.client_address[0]} {fmt % args}\n")
 
@@ -630,6 +668,13 @@ class Handler(BaseHTTPRequestHandler):
                     if dev is None:
                         return
                     return fn(self, dev, *mt.groups())
+                if kind == "admin_api":
+                    # 관리자 화면의 새 요청 알림 (읽기 전용 JSON, 세션 없으면 401)
+                    sess = self.session()
+                    if not sess:
+                        return self.json({"error": "unauthorized"}, 401)
+                    self.sess = sess
+                    return fn(self, *mt.groups())
                 if kind in ("admin", "admin_raw"):
                     with self.server.db.tx() as c:
                         has_admin = c.execute("SELECT 1 FROM admins LIMIT 1").fetchone()
@@ -671,7 +716,7 @@ class Handler(BaseHTTPRequestHandler):
         if sess:
             with self.server.db.tx() as c:
                 n_exc = pending_exception_count(c)
-            badge = f' <span class="nbadge">{n_exc}</span>' if n_exc else ""
+            badge = f' <span id="exc-badge" class="nbadge"{"" if n_exc else " hidden"}>{n_exc or ""}</span>'
             links = "".join(f'<a href="{href}" class="{"on" if active == key else ""}">{label}</a>'
                             for key, href, label in (("dash", "/", "대시보드"), ("dev", "/devices", "단말"),
                                                      ("exc", "/exceptions", "위험 수용" + badge),
@@ -1564,6 +1609,23 @@ def exception_row_html(h: Handler, x, show_device=True, back="/exceptions") -> s
             f'<td><div class="reason">{e(x["reason"])}</div></td><td>{req}</td><td>{dec}</td><td>{act}</td></tr>')
 
 
+def admin_pending_summary(h: Handler):
+    """승인 대기 건수와 새로 들어온 단말 요청 (관리자 화면이 20초마다 확인)."""
+    since = h.query.get("since", "")
+    since = int(since) if since.isdigit() else None
+    with h.server.db.tx() as c:
+        count = pending_exception_count(c)
+        latest = c.execute("SELECT MAX(id) FROM exceptions WHERE source='agent'").fetchone()[0]
+        items = []
+        if since is not None:
+            items = [{"id": r["id"], "pc": r["hostname"], "check_id": r["check_id"],
+                      "title": TITLES.get(r["check_id"], "")}
+                     for r in c.execute("SELECT e.id, d.hostname, e.check_id FROM exceptions e "
+                                        "JOIN devices d ON d.id=e.device_id WHERE e.status='pending' "
+                                        "AND e.source='agent' AND e.id>? ORDER BY e.id DESC LIMIT 5", (since,))]
+    return h.json({"count": count, "latest_id": latest, "items": items})
+
+
 def exceptions_page(h: Handler):
     tab = h.query.get("tab", "pending")
     soon = (date.today() + timedelta(days=14)).isoformat()
@@ -1584,6 +1646,8 @@ def exceptions_page(h: Handler):
 <section class="card"><div class="tabs">{tabs}</div>
 <div class="scroll"><table class="list"><thead><tr><th>상태</th><th>PC</th><th>항목</th><th>사유</th><th>요청</th><th>결정</th><th></th></tr></thead>
 <tbody>{body_rows or '<tr><td colspan=7>없음</td></tr>'}</tbody></table></div>
+<p class="note">새 요청이 들어오면 관리자 페이지 오른쪽 위에 알림이 뜹니다. 창을 내려 두었을 때도 알림을 받으려면
+<button type="button" class="btn ghost" data-notify>브라우저 알림 켜기</button></p>
 <p class="note">승인하면 해당 단말의 그 항목은 만료일까지 점수 계산에서 빠집니다 (요청한 기간이 기본값으로 선택되며, 승인할 때 바꿀 수 있습니다. "영구"는 취소할 때까지 유지됩니다).
 주의 상태로 승인한 항목이 나중에 취약으로 나빠지면 위험 수용이 적용되지 않습니다.</p></section>"""
     return h.html(h.page("위험 수용", body, "exc"))
@@ -1782,6 +1846,7 @@ ROUTES = [
     ("POST", r"/devices/(\d+)/status", device_status, "admin"),
     ("POST", r"/devices/(\d+)/delete", device_delete, "admin"),
     ("GET", r"/exceptions", exceptions_page, "admin"),
+    ("GET", r"/api/admin/pending-summary", admin_pending_summary, "admin_api"),
     ("POST", r"/exceptions/(\d+)/decide", exception_decide, "admin"),
     ("POST", r"/devices/(\d+)/exceptions", device_exception_create, "admin"),
     ("GET", r"/settings", settings_page, "admin"),

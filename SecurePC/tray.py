@@ -58,7 +58,7 @@ IDI_SHIELD, IDI_WARNING = 32518, 32515
 ERROR_ALREADY_EXISTS = 183
 SW_SHOWNORMAL = 1
 
-CMD_DASHBOARD, CMD_REPORT, CMD_SCAN, CMD_FOLDER, CMD_EXCEPTION, CMD_SYNC = 1, 2, 3, 4, 5, 6
+CMD_DASHBOARD, CMD_REPORT, CMD_SCAN, CMD_FOLDER, CMD_EXCEPTION, CMD_SYNC, CMD_HISTORY = 1, 2, 3, 4, 5, 6, 7
 SYNC_TIMEOUT = 180   # '지금 정책 가져오기' 후 결과를 기다리는 시간(초)
 IMAGE_ICON, LR_LOADFROMFILE, SM_CXSMICON, SM_CYSMICON = 1, 0x10, 49, 50
 ICON_DIR = INSTALL_DIR / "icons"
@@ -141,6 +141,11 @@ class Tray:
         self.reports = reports_dir()
         self.state = None          # latest.json 요약
         self.mtime = None
+        try:
+            import exreq
+            exreq.cleanup_history_temp()   # 남은 신청 내역 임시 파일 정리
+        except Exception:  # noqa: BLE001
+            pass
         self.hinst = kernel32.GetModuleHandleW(None)
         self.icons = {k: self._load_icon(k) for k in ("ok", "warn", "fail", "none")}
         self._wndproc = WNDPROC(self._proc)   # 참조를 유지해야 콜백이 해제되지 않습니다
@@ -285,6 +290,20 @@ class Tray:
             _log_error()
             self.balloon(APP_NAME, "예외 요청 창을 열지 못했습니다.", warn=True)
 
+    def _show_history(self):
+        import exreq
+        proc = getattr(self, "history_proc", None)
+        if proc is not None and proc.poll() is None:
+            self.balloon(APP_NAME, "신청 내역 창이 이미 열려 있습니다.")
+            return
+        rows = exreq.history_rows(self._exceptions(), exreq.load_status(self._data_dir()),
+                                  (self.state or {}).get("titles", {}))
+        try:
+            self.history_proc = exreq.launch_history(rows)
+        except OSError:
+            _log_error()
+            self.balloon(APP_NAME, "신청 내역 창을 열지 못했습니다.", warn=True)
+
     def _prev_from_history(self):
         """history.json에서 직전 진단 기록 (점수, 취약 항목)."""
         try:
@@ -395,6 +414,8 @@ class Tray:
         if n_acc or n_wait:
             user32.AppendMenuW(m, MF_STRING | MF_GRAYED, 0, f"위험 수용 {n_acc}건 · 승인 대기 {n_wait}건")
         user32.AppendMenuW(m, MF_STRING, CMD_EXCEPTION, "위험 수용(예외) 요청...")
+        has_srv = (self._data_dir() / "exceptions.json").exists()
+        user32.AppendMenuW(m, MF_STRING | (0 if has_srv else MF_GRAYED), CMD_HISTORY, "내 예외 신청 내역...")
         user32.AppendMenuW(m, MF_STRING | (MF_GRAYED if self.sync_requested else 0), CMD_SYNC,
                            "지금 정책 가져오기" + (" (가져오는 중...)" if self.sync_requested else ""))
         last = self._last_sync()
@@ -438,6 +459,8 @@ class Tray:
             self._request_exception()
         elif cmd == CMD_SYNC:
             self._sync_now()
+        elif cmd == CMD_HISTORY:
+            self._show_history()
 
     # ------------------------------------------------------------ 메시지
     def _proc(self, hwnd, msg, wparam, lparam):

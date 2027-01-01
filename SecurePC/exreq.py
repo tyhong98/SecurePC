@@ -205,13 +205,16 @@ def process_queue(dd: Path, send, log=None, now=time.time) -> list[tuple[str, st
             continue
         stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now()))
         data: dict = {}
+        created = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mtime))
         try:
             data = _read_request(ent.path)
             payload = validate(data, uuid)
         except (OSError, ValueError) as ex:
             out.append((uuid, "error", str(ex)))
             status[uuid] = {"check_id": str(data.get("check_id") or "")[:20],
-                            "status": "error", "message": str(ex)[:200], "time": stamp}
+                            "status": "error", "message": str(ex)[:200], "time": stamp,
+                            "reason": " ".join(str(data.get("reason") or "").split())[:REASON_MAX],
+                            "created": created}
             _remove(ent.path)
             continue
         sid, account = file_owner(ent.path)
@@ -230,11 +233,12 @@ def process_queue(dd: Path, send, log=None, now=time.time) -> list[tuple[str, st
             else:
                 out.append((uuid, "waiting", str(ex)[:200]))
                 status[uuid] = {"check_id": payload["check_id"], "status": "waiting",
-                                "message": "서버에 연결하지 못해 다음에 다시 보냅니다", "time": stamp}
+                                "message": "서버에 연결하지 못해 다음에 다시 보냅니다", "time": stamp,
+                                "days": payload["days"], "reason": payload["reason"], "created": created}
                 break   # 서버에 닿지 않으면 나머지도 다음에
         out.append((uuid, st, msg))
         status[uuid] = {"check_id": payload["check_id"], "status": st, "message": msg, "time": stamp,
-                        "days": payload["days"]}
+                        "days": payload["days"], "reason": payload["reason"], "created": created}
         _remove(ent.path)
         if log:
             log.info(f"예외 요청 {payload['check_id']} ({payload['requester']}): {st} {msg}")
@@ -323,7 +327,7 @@ $tb.MaxLength = [int]$cfg.max
 $tb.Location = New-Object System.Drawing.Point(16, 152)
 $tb.Size = New-Object System.Drawing.Size(528, 150)
 $f.Controls.Add($tb)
-Add-Label '관리자가 승인하면 이 항목은 기간 동안 보안 점수 계산에서 빠집니다. 요청은 다음 서버 통신 때(1분 이내) 관리자에게 전달되고, 결과는 트레이 알림으로 알려 드립니다.' 310 40
+Add-Label '관리자가 승인하면 이 항목은 기간 동안 보안 점수 계산에서 빠집니다. 요청은 바로 관리자에게 전달되고, 결과는 트레이 알림으로 알려 드립니다.' 310 40
 $ok = New-Object System.Windows.Forms.Button
 $ok.Text = '요청 보내기'
 $ok.Location = New-Object System.Drawing.Point(344, 356)
@@ -352,7 +356,9 @@ $ok.Add_Click({
     Msg ("요청을 저장하지 못했습니다: " + $_.Exception.Message) 'Error'
     return
   }
-  Msg ($item.id + " 예외 요청을 접수했습니다 (" + $per.label + ").`r`n관리자의 승인 결과는 트레이 알림으로 알려 드립니다.") 'Information'
+  # 0.6.3: 다음 동기화를 기다리지 않고 바로 서버로 보냅니다 (실패해도 1분 안에 자동 전송)
+  try { Start-Process -FilePath 'schtasks.exe' -ArgumentList '/Run','/TN','\SecurePC\ServerSync' -WindowStyle Hidden } catch {}
+  Msg ($item.id + " 예외 요청을 접수해 관리자에게 보냈습니다 (" + $per.label + ").`r`n관리자의 승인 결과는 트레이 알림으로 알려 드립니다.") 'Information'
   $f.Close()
 })
 [void]$f.ShowDialog()
@@ -367,13 +373,186 @@ def ps_script(items: list[dict], out_dir: Path) -> str:
     return PS_TEMPLATE.replace("__CFG__", json.dumps(cfg, ensure_ascii=False))
 
 
-def ps_command(items: list[dict], out_dir: Path) -> list[str]:
-    enc = base64.b64encode(ps_script(items, out_dir).encode("utf-16-le")).decode("ascii")
+def _ps_argv(script: str) -> list[str]:
+    enc = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
     return ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-STA", "-WindowStyle", "Hidden",
             "-EncodedCommand", enc]
+
+
+def ps_command(items: list[dict], out_dir: Path) -> list[str]:
+    return _ps_argv(ps_script(items, out_dir))
 
 
 def launch_form(items: list[dict], out_dir: Path):
     """입력 창을 띄웁니다 (트레이, 사용자 권한). 창은 별도 프로세스라 트레이를 막지 않습니다."""
     return subprocess.Popen(ps_command(items, out_dir), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                             close_fds=True)
+
+
+# ---------------------------------------------------------------- 내 예외 신청 내역 (0.6.3)
+
+STATE_KO = {"pending": "승인 대기", "approved": "승인", "rejected": "반려", "expired": "만료",
+            "revoked": "취소", "resolved": "해소", "cancelled": "철회"}
+LOCAL_KO = {"waiting": "전송 대기", "error": "오류", "sent": "승인 대기"}
+
+
+def period_label(days) -> str:
+    if days is None or days == "":
+        return "-"
+    try:
+        d = int(days)
+    except (TypeError, ValueError):
+        return "-"
+    return dict(PERIODS).get(d, f"{d}일")
+
+
+def history_rows(exceptions: list, status: dict, titles: dict | None = None) -> list[dict]:
+    """서버가 알려 준 예외 상태(exceptions.json)와 이 PC의 전송 기록(request_status.json)을 합칩니다.
+    관리자가 직접 등록한 건은 '내 신청'이 아니므로 뺍니다. 모든 값은 문자열입니다."""
+    titles = titles or {}
+    status = status if isinstance(status, dict) else {}
+    rows, seen = [], set()
+
+    def s(v):
+        return "-" if v is None or v == "" else str(v)
+
+    def item(cid):
+        cid = str(cid or "")
+        t = titles.get(cid, "")
+        return f"{cid} {t}".strip() or "-"
+
+    for x in exceptions or []:
+        if not isinstance(x, dict) or x.get("source") == "admin":
+            continue
+        uuid = str(x.get("request_uuid") or "")
+        local = status.get(uuid) if uuid else None
+        if x.get("source") is None and local is None:
+            continue   # 0.6.2 이전 서버: 이 PC가 보낸 기록이 있는 건만 표시
+        seen.add(uuid)
+        st = str(x.get("status") or "")
+        local = local if isinstance(local, dict) else {}
+        days = x.get("req_days") if x.get("req_days") is not None else local.get("days")
+        note = ""
+        if st == "rejected":
+            note = f"반려 사유: {x.get('note') or '(없음)'}"
+        elif x.get("note"):
+            note = f"관리자 메모: {x.get('note')}"
+        rows.append({"item": item(x.get("check_id")), "period": period_label(days),
+                     "state": STATE_KO.get(st, st or "-"), "kind": st,
+                     "requested": s(x.get("created") or local.get("created") or local.get("time")),
+                     "decided": s(x.get("decided")) if st != "pending" else "-",
+                     "until": ("영구" if not x.get("until") else str(x["until"])) if st == "approved" else "-",
+                     "reason": s(x.get("reason") or local.get("reason")), "note": note})
+    for uuid, r in status.items():
+        if uuid in seen or not isinstance(r, dict):
+            continue
+        st = str(r.get("status") or "")
+        rows.append({"item": item(r.get("check_id")), "period": period_label(r.get("days")),
+                     "state": LOCAL_KO.get(st, st or "-"), "kind": st,
+                     "requested": s(r.get("created") or r.get("time")), "decided": "-", "until": "-",
+                     "reason": s(r.get("reason")),
+                     "note": str(r.get("message") or "") if st in ("error", "waiting") else ""})
+    rows.sort(key=lambda r: r["requested"], reverse=True)
+    return rows
+
+
+HISTORY_TEMPLATE = r"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+[System.Windows.Forms.Application]::EnableVisualStyles()
+$cfg = @'
+__CFG__
+'@ | ConvertFrom-Json
+$rows = @()
+try {
+  $rows = @([System.IO.File]::ReadAllText($cfg.data, [System.Text.Encoding]::UTF8) | ConvertFrom-Json)
+} finally {
+  try { Remove-Item -LiteralPath $cfg.data -Force } catch {}
+}
+$f = New-Object System.Windows.Forms.Form
+$f.Text = 'SecurePC - 내 예외 신청 내역'
+$f.Size = New-Object System.Drawing.Size(960, 540)
+$f.StartPosition = 'CenterScreen'
+$f.Font = New-Object System.Drawing.Font('Malgun Gothic', 9)
+$f.AutoScaleMode = 'Dpi'
+$f.TopMost = $true
+$g = New-Object System.Windows.Forms.DataGridView
+$g.Dock = 'Fill'; $g.ReadOnly = $true; $g.AllowUserToAddRows = $false; $g.AllowUserToDeleteRows = $false
+$g.SelectionMode = 'FullRowSelect'; $g.MultiSelect = $false; $g.RowHeadersVisible = $false
+$g.AutoSizeColumnsMode = 'Fill'; $g.BackgroundColor = [System.Drawing.Color]::White
+foreach ($c in @(@('항목',34), @('요청 기간',10), @('상태',11), @('요청 시각',15), @('처리 시각',15), @('만료일',12))) {
+  $col = New-Object System.Windows.Forms.DataGridViewTextBoxColumn
+  $col.HeaderText = $c[0]; $col.FillWeight = $c[1]; [void]$g.Columns.Add($col)
+}
+foreach ($r in $rows) {
+  $i = $g.Rows.Add([string]$r.item, [string]$r.period, [string]$r.state, [string]$r.requested,
+                   [string]$r.decided, [string]$r.until)
+  if ($r.kind -eq 'rejected' -or $r.kind -eq 'error') { $g.Rows[$i].DefaultCellStyle.ForeColor = [System.Drawing.Color]::FromArgb(180, 30, 30) }
+  elseif ($r.kind -eq 'approved') { $g.Rows[$i].DefaultCellStyle.ForeColor = [System.Drawing.Color]::FromArgb(20, 110, 50) }
+}
+$detail = New-Object System.Windows.Forms.TextBox
+$detail.Multiline = $true; $detail.ReadOnly = $true; $detail.ScrollBars = 'Vertical'
+$detail.Dock = 'Bottom'; $detail.Height = 110
+$bottom = New-Object System.Windows.Forms.Panel
+$bottom.Dock = 'Bottom'; $bottom.Height = 40
+$hint = New-Object System.Windows.Forms.Label
+$hint.AutoSize = $false; $hint.Location = New-Object System.Drawing.Point(10, 10); $hint.Size = New-Object System.Drawing.Size(760, 22)
+$hint.Text = '처리된 지 30일이 지난 반려·만료 건은 목록에서 빠질 수 있습니다. 행을 고르면 사유가 아래에 보입니다.'
+$close = New-Object System.Windows.Forms.Button
+$close.Text = '닫기'; $close.Size = New-Object System.Drawing.Size(90, 28); $close.Anchor = 'Top,Right'
+$close.Location = New-Object System.Drawing.Point(840, 6)
+$close.Add_Click({ $f.Close() })
+$f.CancelButton = $close
+$bottom.Controls.Add($hint); $bottom.Controls.Add($close)
+$show = {
+  if ($g.SelectedRows.Count -gt 0) {
+    $r = $rows[$g.SelectedRows[0].Index]
+    $t = '사유: ' + [string]$r.reason
+    if ([string]$r.note) { $t = $t + "`r`n" + [string]$r.note }
+    $detail.Text = $t
+  }
+}
+$g.Add_SelectionChanged($show)
+if ($rows.Count -eq 0) { $detail.Text = '신청 내역이 없습니다. 트레이 메뉴의 "위험 수용(예외) 요청..."으로 신청할 수 있습니다.' }
+$f.Controls.Add($g); $f.Controls.Add($detail); $f.Controls.Add($bottom)
+$f.Add_Shown({ $close.Left = $bottom.ClientSize.Width - $close.Width - 12; & $show; $f.Activate() })
+$f.Add_Resize({ $close.Left = $bottom.ClientSize.Width - $close.Width - 12 })
+[void]$f.ShowDialog()
+"""
+
+
+def history_script(data_path) -> str:
+    # 데이터는 임시 파일로 넘깁니다 (명령줄 길이 제한, 그리고 스크립트에 값을 섞지 않기 위해)
+    return HISTORY_TEMPLATE.replace("__CFG__", json.dumps({"data": str(data_path)}, ensure_ascii=False))
+
+
+def launch_history(rows: list[dict]):
+    """신청 내역 창을 띄웁니다 (트레이, 사용자 권한). 데이터는 사용자 %TEMP%의 임시 파일로 넘깁니다."""
+    import tempfile
+    fd, path = tempfile.mkstemp(prefix="spc_hist_", suffix=".json")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(rows, fh, ensure_ascii=False)
+    try:
+        return subprocess.Popen(_ps_argv(history_script(path)),
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), close_fds=True)
+    except OSError:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        raise
+
+
+def cleanup_history_temp(max_age=86400):
+    import tempfile
+    try:
+        for e in os.scandir(tempfile.gettempdir()):
+            if e.name.startswith("spc_hist_") and e.name.endswith(".json") and e.is_file(follow_symlinks=False) \
+                    and time.time() - e.stat(follow_symlinks=False).st_mtime > max_age:
+                try:
+                    os.remove(e.path)
+                except OSError:
+                    pass
+    except OSError:
+        pass
